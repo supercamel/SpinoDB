@@ -22,15 +22,15 @@ Turns the DocNode into an array and deletes any sub-nodes.
 
 ## set_int
 
-    `spino_docnode_set_int(SpinoDocNode* self, int value)`
+    `spino_docnode_set_int(SpinoDocNode* self, gint64 value)`
 
-Turns the DocNode into an integer node and assigns the value to it
+Turns the DocNode into a signed 64-bit integer node and assigns the value to it
 
 ## set_uint
 
-    `spino_docnode_set_uint(SpinoDocNode* self, guint value)`
+    `spino_docnode_set_uint(SpinoDocNode* self, guint64 value)`
 
-Turns the DocNode into an unsigned int node and assigns the value to it
+Turns the DocNode into an unsigned 64-bit integer node and assigns the value to it
 
 ## set_double
 
@@ -58,7 +58,7 @@ Turns the DocNode into a null type
 
 ## add_int_member
 
-    `spino_docnode_add_int_member(SpinoDocNode* self, const gchar* name, const int value)`
+    `spino_docnode_add_int_member(SpinoDocNode* self, const gchar* name, const gint64 value)`
 
 If 'self' is an object, an integer field is added to the object with name as 'name' and value 'value'.
 
@@ -73,7 +73,7 @@ Example
 
 ## add_uint_member
 
-    `spino_docnode_add_uint_member(SpinoDocNode* self, const gchar* name, const guint value)`
+    `spino_docnode_add_uint_member(SpinoDocNode* self, const gchar* name, const guint64 value)`
 
 If 'self' is an object, a uint field is added to the object with name as 'name' and value 'value'.
 

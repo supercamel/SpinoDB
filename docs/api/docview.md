@@ -20,13 +20,13 @@ In Vala and Python, the types are Spino.ValueType.INT, Spino.ValueType.UINT etc
 
 ## get_int
 
-    `int spino_docview_get_int(SpinoDocView* self)`
+    `gint64 spino_docview_get_int(SpinoDocView* self)`
 
 Returns the int value of self. The DocView node must be of type int.
 
 ## get_uint
 
-    `guint spino_docview_get_uint(SpinoDocView* self)`
+    `guint64 spino_docview_get_uint(SpinoDocView* self)`
 
 Returns the uint value of self. The DocView must be of type uint.
 
@@ -44,9 +44,9 @@ Returns the boolean value of self. The DocView must be of type bool.
 
 ## get_string
 
-    `const gchar* spino_docview_get_string(SpinoDocView* self)`
+    `gchar* spino_docview_get_string(SpinoDocView* self)`
 
-Returns the value of self as a null terminated string. The DocView must be of type string.
+Returns an owned string copy or `NULL` for a non-string value. C callers free the copy with `g_free()`.
 
 ## get_value_type
 
@@ -68,39 +68,39 @@ Returns the VALUETYPE of a member. If self is not an object or name does not exi
 
 ## get_int_member
 
-    `int spino_docview_get_int_member(SpinoDocView* self, const gchar* name)`
+    `gint64 spino_docview_get_int_member(SpinoDocView* self, const gchar* name)`
 
-Gets an integer value from a member. self must be an object, name must exist and be of integer type.
+Returns the signed 64-bit integer value. A missing, non-integer or out-of-range member returns -1.
 
 ## get_uint_member
 
-    `guint spino_docview_get_uint_member(SpinoDocView* self, const gchar* name)`
+    `guint64 spino_docview_get_uint_member(SpinoDocView* self, const gchar* name)`
 
-Gets a uint value from a member. self must be an object, name must exist and be of type uint.
+Returns the unsigned 64-bit integer value. A missing, non-integer or negative member returns 0.
 
 ## get_bool_member
 
-    `guint spino_docview_get_bool_member(SpinoDocView* self, const gchar* name)`
+    `gboolean spino_docview_get_bool_member(SpinoDocView* self, const gchar* name)`
 
 Gets a bool value from a member. self must be an object, name must exist and be of type bool.
 
 ## get_double_member
 
-    `guint spino_docview_get_double_member(SpinoDocView* self, const gchar* name)`
+    `double spino_docview_get_double_member(SpinoDocView* self, const gchar* name)`
 
 Gets a double value from a member. self must be an object, name must exist and be of type double.
 
 ## get_string_member
 
-    `const gchar* spino_docview_get_string_member(SpinoDocView* self, const gchar* name)`
+    `gchar* spino_docview_get_string_member(SpinoDocView* self, const gchar* name)`
 
-Gets a string value from a member. self must be an object, name must exist and be of type string.
+Returns an owned string copy or `NULL` if the member is absent or has a different type. C callers free the copy with `g_free()`.
 
 ## get_member
 
     `SpinoDocView* spino_docview_get_member(SpinoDocView* self, const gchar* name)`
 
-Gets a member as a DocView. self must be an object, name must exist and can be of any type. 
+Returns a view of the member or `NULL` if absent.
 
 ## member_begin
 
@@ -116,9 +116,9 @@ Returns a MemberIterator to the last member of self. Self must of type object.
 
 ## get_element
 
-    `SpinoDocView* spino_docview_get_element(SpinoDocView* self, guint index)`
+    `SpinoDocView* spino_docview_get_element(SpinoDocView* self, gsize index)`
 
-Returns a DocView to an element of an array. self must be an array.
+Returns a view of the array element or `NULL` if absent.
 
 ## begin
 

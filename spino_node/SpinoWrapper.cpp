@@ -21,6 +21,8 @@
 #include "SpinoWrapper.h"
 #include "CollectionWrapper.h"
 
+using namespace Binding;
+
 Napi::Object DatabaseWrapper::Init(Napi::Env env, Napi::Object exports)
 {
     Napi::Function func =
@@ -48,411 +50,161 @@ Napi::Object DatabaseWrapper::Init(Napi::Env env, Napi::Object exports)
                     InstanceMethod("consolidate", &DatabaseWrapper::consolidate),
                     InstanceMethod("execute", &DatabaseWrapper::execute)
                     });
-
-    Napi::FunctionReference *constructor = new Napi::FunctionReference();
-    *constructor = Napi::Persistent(func);
-    env.SetInstanceData(constructor);
-
     exports.Set("Spino", func);
     return exports;
 }
 
 DatabaseWrapper::DatabaseWrapper(const Napi::CallbackInfo &info)
-    : Napi::ObjectWrap<DatabaseWrapper>(info)
+    : Napi::ObjectWrap<DatabaseWrapper>(info), db(std::make_shared<Spino::Database>())
 {
-    this->db = new Spino::Database();
-}
-
-DatabaseWrapper::~DatabaseWrapper()
-{
-    delete this->db;
+    arity(info, 0);
 }
 
 Napi::Value DatabaseWrapper::getCollection(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    Spino::Collection *collection = this->db->get_collection(name.Utf8Value());
-
-    // Create an object that wraps the collection
-    Napi::Object obj = CollectionWrapper::constructor->New({Napi::External<Spino::Collection>::New(env, collection)});
-
-    // Return the object
-    return obj;
+    auto env = info.Env();
+    auto *collection = db->get_collection(argument(info));
+    CollectionHandle handle{db, collection, collection->revision()};
+    return env.GetInstanceData<Constructors>()->collection.New({
+        Napi::External<CollectionHandle>::New(env, &handle)});
 }
 
 Napi::Value DatabaseWrapper::hasCollection(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    bool hasCollection = this->db->has_collection(name.Utf8Value());
-
-    // Return the object
-    return Napi::Boolean::New(env, hasCollection);
+    return Napi::Boolean::New(info.Env(), db->has_collection(argument(info)));
 }
 
 Napi::Value DatabaseWrapper::listCollections(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    auto collections = this->db->listCollections();
-
-    Napi::Array array = Napi::Array::New(env);
-
-    int count = 0;
-    for(auto name : collections) {
-        array[count++] = Napi::String::New(env, name);
-    }
-
-    return array;
+    arity(info, 0);
+    auto names = db->listCollections();
+    auto result = Napi::Array::New(info.Env(), names.size());
+    for (size_t i = 0; i < names.size(); ++i)
+        result.Set(i, names[i]);
+    return result;
 }
 
 Napi::Value DatabaseWrapper::dropCollection(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    this->db->drop_collection(name.Utf8Value());
-
-    // Return the object
-    return env.Undefined();
+    db->drop_collection(argument(info));
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::setBoolValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsBoolean())
-    {
-        Napi::TypeError::New(env, "String and Boolean expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    Napi::Boolean value = info[1].As<Napi::Boolean>();
-    this->db->set_bool_value(name.Utf8Value(), value.Value());
-
-    // Return the object
-    return env.Undefined();
+    const auto key = argument(info, 2);
+    if (!info[1].IsBoolean())
+        throw Napi::TypeError::New(info.Env(), "Expected a boolean");
+    db->set_bool_value(key, info[1].As<Napi::Boolean>().Value());
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::getBoolValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    bool value = this->db->get_bool_value(name.Utf8Value());
-
-    // Return the object
-    return Napi::Boolean::New(env, value);
+    return Napi::Boolean::New(info.Env(), db->get_bool_value(argument(info)));
 }
 
 Napi::Value DatabaseWrapper::setIntValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsNumber())
-    {
-        Napi::TypeError::New(env, "String and Number expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    Napi::Number value = info[1].As<Napi::Number>();
-    this->db->set_int_value(name.Utf8Value(), value.Int32Value());
-
-    return env.Undefined();
+    const auto key = argument(info, 2);
+    db->set_int_value(key, integer<int64_t>(info[1]));
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::getIntValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    int value = this->db->get_int_value(name.Utf8Value());
-
-    return Napi::Number::New(env, value);
+    return jsInteger(info.Env(), db->get_int_value(argument(info)));
 }
 
 Napi::Value DatabaseWrapper::setUintValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsNumber())
-    {
-        Napi::TypeError::New(env, "String and Number expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    Napi::Number value = info[1].As<Napi::Number>();
-    this->db->set_uint_value(name.Utf8Value(), value.Uint32Value());
-
-    return env.Undefined();
+    const auto key = argument(info, 2);
+    db->set_uint_value(key, integer<uint64_t>(info[1]));
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::getUintValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    unsigned int value = this->db->get_uint_value(name.Utf8Value());
-
-    return Napi::Number::New(env, value);
-}
-
-Napi::Value DatabaseWrapper::setStringValue(const Napi::CallbackInfo &info)
-{
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsString())
-    {
-        Napi::TypeError::New(env, "String and String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    Napi::String value = info[1].As<Napi::String>();
-    this->db->set_string_value(name.Utf8Value(), value.Utf8Value());
-
-    return env.Undefined();
-}
-
-Napi::Value DatabaseWrapper::getStringValue(const Napi::CallbackInfo &info)
-{
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    std::string value = this->db->get_string_value(name.Utf8Value());
-
-    return Napi::String::New(env, value);
+    return jsInteger(info.Env(), db->get_uint_value(argument(info)));
 }
 
 Napi::Value DatabaseWrapper::setDoubleValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsNumber())
-    {
-        Napi::TypeError::New(env, "String and Number expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    Napi::Number value = info[1].As<Napi::Number>();
-    this->db->set_double_value(name.Utf8Value(), value.DoubleValue());
-
-    return env.Undefined();
+    const auto key = argument(info, 2);
+    db->set_double_value(key, number(info[1]));
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::getDoubleValue(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
+    return Napi::Number::New(info.Env(), db->get_double_value(argument(info)));
+}
 
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
+Napi::Value DatabaseWrapper::setStringValue(const Napi::CallbackInfo &info)
+{
+    const auto key = argument(info, 2);
+    db->set_string_value(key, text(info[1]));
+    return info.Env().Undefined();
+}
 
-    Napi::String name = info[0].As<Napi::String>();
-    double value = this->db->get_double_value(name.Utf8Value());
-
-    return Napi::Number::New(env, value);
+Napi::Value DatabaseWrapper::getStringValue(const Napi::CallbackInfo &info)
+{
+    const auto *v = db->get_value(argument(info));
+    return v && v->is_string() ? toJS(info.Env(), v) : Napi::String::New(info.Env(), "");
 }
 
 Napi::Value DatabaseWrapper::hasKey(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String name = info[0].As<Napi::String>();
-    bool value = this->db->has_key(name.Utf8Value());
-
-    return Napi::Boolean::New(env, value);
+    return Napi::Boolean::New(info.Env(), db->has_key(argument(info)));
 }
 
 Napi::Value DatabaseWrapper::save(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String path = info[0].As<Napi::String>();
-    this->db->save(path.Utf8Value());
-
-    return env.Undefined();
+    if (db->save(argument(info)) != Spino::FILE_ERROR_NONE)
+        throw Napi::Error::New(info.Env(), "Could not save database");
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::load(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String path = info[0].As<Napi::String>();
-    this->db->load(path.Utf8Value());
-
-    return env.Undefined();
+    return Napi::Boolean::New(info.Env(), db->load(argument(info)) == Spino::FILE_ERROR_NONE);
 }
 
 Napi::Value DatabaseWrapper::consolidate(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String path = info[0].As<Napi::String>();
-
-    try {
-        this->db->consolidate(path);
-    }
-    catch(std::exception& err) {
-        throw Napi::Error::New(env, err.what());
-    }
-
-    return env.Undefined();
+    if (db->consolidate(argument(info)) != Spino::FILE_ERROR_NONE)
+        throw Napi::Error::New(info.Env(), "Could not consolidate journal");
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::enableJournal(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String path = info[0].As<Napi::String>();
-
-    this->db->enable_journal(path);
-
-    return env.Undefined();
+    auto path = argument(info);
+    if (!std::ofstream(path, std::ios::app))
+        throw Napi::Error::New(info.Env(), "Could not open journal");
+    db->enable_journal(path);
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::disableJournal(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    this->db->disable_journal();
-
-    return env.Undefined();
+    arity(info, 0);
+    db->disable_journal();
+    return info.Env().Undefined();
 }
 
 Napi::Value DatabaseWrapper::execute(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String query = info[0].As<Napi::String>();
-    std::string result;
-    try {
-        result = this->db->execute(query.Utf8Value());
-    }
-    catch(std::exception& err) {
-        throw Napi::Error::New(env, err.what());
-    }
-
-    return Napi::String::New(env, result);
+    return Napi::String::New(info.Env(), db->execute(argument(info)));
 }
 
 Napi::Value DatabaseWrapper::Escape(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String query = info[0].As<Napi::String>();
-    std::string result = Spino::escape(query.Utf8Value());
-
-    return Napi::String::New(env, result);
+    arity(info, 1);
+    return Napi::String::New(info.Env(), Spino::escape(text(info[0])));
 }
 
 Napi::Value DatabaseWrapper::Unescape(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String query = info[0].As<Napi::String>();
-    std::string result = Spino::unescape(query.Utf8Value());
-
-    return Napi::String::New(env, result);
+    return Napi::String::New(info.Env(), Spino::unescape(argument(info)));
 }

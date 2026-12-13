@@ -30,18 +30,27 @@
 
 namespace Spino
 {
-	class QueryExecutor
-	{
-	public:
-		QueryExecutor();
-		void set_instructions(const std::vector<Token>* tokens);
-		bool execute_query(DomNode *document);
-	private:
-		void print_stack();
+    class QueryExecutor
+    {
+    public:
+        QueryExecutor();
+        void set_instructions(const std::vector<Token>* tokens);
+        bool execute_query(DomNode *document);
 
-        std::vector<DomNode*> stack;
-		std::vector<Token> tokens;
-	};
+    private:
+        struct Instruction
+        {
+            TOKEN op;
+            size_t jump;
+            DomNode value;
+            std::shared_ptr<std::regex> regex;
+        };
+
+        std::vector<Instruction> program;
+        std::vector<const DomView*> stack;
+        DomNode missing;
+        DomNode yes{true}, no{false};
+    };
 }
 
 #endif

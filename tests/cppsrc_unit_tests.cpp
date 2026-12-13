@@ -159,6 +159,12 @@ namespace
     }
 }
 
+void query_tests();
+void dom_tests();
+void database_tests();
+void script_tests();
+void model_tests();
+
 int main()
 {
     test_cursor_no_match_does_not_deref_end();
@@ -169,6 +175,13 @@ int main()
     test_query_operator_prefixes_are_rejected();
     test_identifier_at_end_does_not_read_past_end();
 
+    query_tests();
+    dom_tests();
+    database_tests();
+    script_tests();
+    model_tests();
+    assert(dom_node_allocator.get_n_allocations() == 0);
+    assert(dom_object_allocator.get_n_allocations() == 0);
     std::cout << "cppsrc unit tests passed\n";
     return 0;
 }

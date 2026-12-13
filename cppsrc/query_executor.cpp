@@ -19,435 +19,198 @@
 //  DEALINGS IN THE SOFTWARE.
 
 #include "query_executor.h"
-#include "query_parser.h"
-
-#include <regex>
-
-#include <iostream>
-using namespace std;
 
 namespace Spino
 {
     QueryExecutor::QueryExecutor()
     {
+        missing.set_invalid();
     }
 
-    void QueryExecutor::set_instructions(const std::vector<Token>* i)
+    void QueryExecutor::set_instructions(const std::vector<Token>* tokens)
     {
-        tokens = *i;
+        // Own the operands so the parser and its query string can go away.
+        if (program.size() != tokens->size())
+            program = std::vector<Instruction>(tokens->size());
+        stack.reserve(tokens->size());
+        for (size_t i = 0; i < tokens->size(); ++i)
+        {
+            const auto &token = (*tokens)[i];
+            auto &step = program[i];
+            step.op = token.token;
+            step.jump = token.jump;
+            step.regex = token.regex;
+            switch (step.op)
+            {
+            case TOK_STRING_LITERAL:
+            case TOK_FIELD_NAME:
+                if (token.string_needs_unescape)
+                {
+                    auto text = unescape(std::string(token.raw, token.len));
+                    step.value.set_string(text.c_str(), text.size(), true);
+                }
+                else
+                    step.value.set_string(token.len ? token.raw : "", token.len, true);
+                break;
+            case TOK_NUMERIC_LITERAL:
+                token.set_number(step.value);
+                break;
+            case TOK_BOOL_LITERAL:
+                step.value.set_bool(token.raw[0] == 't');
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    static bool type_matches(const DomView &value, const char *type)
+    {
+        if (strcmp(type, "number") == 0)
+            return value.is_numeric() && value.get_type() != DOM_NODE_TYPE_BOOL;
+        if (strcmp(type, "string") == 0)
+            return value.is_string();
+        return strcmp(type, dom_node_type_to_string(value.get_type())) == 0;
     }
 
     bool QueryExecutor::execute_query(DomNode *document)
     {
-        if (tokens.size() == 0)
-        {
+        if (program.empty())
             return true;
-        }
 
-/*
-        cout << "Instructions:" << endl;
-        for(auto tok : tokens) {
-            cout << "\t" << token_to_string(tok.token) << " " << std::string(tok.raw, tok.len) << endl;
-        }
-        */
-
-        for (auto tok : tokens)
+        // Direct field equality is the most common single predicate.
+        if (program.size() == 3 && program[0].op == TOK_FIELD_NAME && program[2].op == TOK_EQUAL)
         {
-            switch (tok.token)
+            const auto *field = document->find_member(program[0].value.get_string());
+            return field && *field == program[1].value;
+        }
+
+        // During evaluation every operand is a borrowed view. No field, even
+        // a nested object or array, needs a deep copy just to test a predicate.
+        stack.clear();
+        auto pop = [&]() {
+            const auto *value = stack.back();
+            stack.pop_back();
+            return value;
+        };
+        auto push = [&](bool result) { stack.push_back(result ? &yes : &no); };
+
+        for (size_t pc = 0; pc < program.size();)
+        {
+            const auto &step = program[pc++];
+            switch (step.op)
             {
-            case TOK_STRING_LITERAL:
-            {
-                DomNode* d = dom_node_allocator.make();
-                if(tok.string_needs_unescape) {
-                    std::string s = unescape(std::string(tok.raw, tok.len));
-                    d->set_string(s.c_str(), s.length(), true);
-                }
-                else {
-                    d->set_string(tok.raw, tok.len, true);
-                }
-                stack.push_back(d);
-            }
-            break;
-            case TOK_NUMERIC_LITERAL:
-            {
-                DomNode* d = dom_node_allocator.make();
-                d->set_double(tok.value);
-                stack.push_back(d);
-            }
-            break;
-            case TOK_BOOL_LITERAL:
-            {
-                DomNode* d = dom_node_allocator.make();
-                d->set_bool(tok.raw[0] == 't');
-                stack.push_back(d);
-            }
-            break;
             case TOK_FIELD_NAME:
             {
-                std::string field_name; 
-                if(tok.string_needs_unescape) {
-                    field_name = unescape(std::string(tok.raw, tok.len));
-                }
-                else {
-                    field_name = std::string(tok.raw, tok.len);
-                }
-
-                if(document->has_member(field_name)) {
-                    DomView tmp = document->get_member(field_name);
-                    DomNode* d = dom_node_allocator.make();
-                    d->copy(&tmp);
-                    stack.push_back(d);
-                }
-                else {
-                    DomNode* d = dom_node_allocator.make();
-                    d->set_invalid();
-                    stack.push_back(d);
-                }
+                const auto *value = document->find_member(step.value.get_string());
+                stack.push_back(value ? value : &missing);
+                break;
             }
-            break;
+            case TOK_STRING_LITERAL:
+            case TOK_NUMERIC_LITERAL:
+            case TOK_BOOL_LITERAL:
+                stack.push_back(&step.value);
+                break;
             case TOK_EQUAL:
-            {
-                auto end = stack.end();
-                DomNode* b = *(--end);
-                DomNode* a = *(--end);
-
-                if (*a == *b)
-                {
-                    a->set_bool(true);
-                }
-                else
-                {
-                    a->set_bool(false);
-                }
-
-                stack.pop_back();
-                dom_node_allocator.delete_object(b);
-            }
-            break;
             case TOK_NE:
             {
-                auto end = stack.end();
-                DomNode* b = *--end;
-                DomNode* a = *--end;
-
-                if (*a == *b)
-                {
-                    a->set_bool(false);
-                }
-                else
-                {
-                    a->set_bool(true);
-                }
-                stack.pop_back();
-                dom_node_allocator.delete_object(b);
+                const auto *rhs = pop();
+                push((*pop() == *rhs) == (step.op == TOK_EQUAL));
+                break;
             }
-            break;
             case TOK_RANGE:
             {
-                auto end = stack.end();
-
-                DomNode* max = *--end;
-                DomNode* min = *--end;
-                DomNode* doc = *--end;
-
-                DomNode* result = dom_node_allocator.make();
-                if ((*doc >= *min) && (*doc <= *max))
-                {
-                    result->set_bool(true);
-                }
-                else
-                {
-                    result->set_bool(false);
-                }
-
-                stack.erase(end, stack.end());
-                dom_node_allocator.delete_object(doc);
-                dom_node_allocator.delete_object(min);
-                dom_node_allocator.delete_object(max);
-                stack.push_back(result);
+                const auto *upper = pop();
+                const auto *lower = pop();
+                const auto *value = pop();
+                push(*value >= *lower && *value <= *upper);
+                break;
             }
-            break;
             case TOK_GREATER_THAN:
-            {
-                DomNode* val = stack.back();
-                stack.pop_back();
-
-                DomNode* doc = stack.back();
-                stack.pop_back();
-
-                DomNode* result = dom_node_allocator.make();
-                result->set_bool(*doc > *val);
-
-                dom_node_allocator.delete_object(doc);
-                dom_node_allocator.delete_object(val);
-                stack.push_back(result);
-            }
-            break;
             case TOK_LESS_THAN:
             {
-                DomNode* val = stack.back();
-                stack.pop_back();
-
-                DomNode* doc = stack.back();
-                stack.pop_back();
-
-
-                DomNode* result = dom_node_allocator.make();
-                result->set_bool(*doc < *val);
-
-                dom_node_allocator.delete_object(doc);
-                dom_node_allocator.delete_object(val);
-                stack.push_back(result);
+                const auto *rhs = pop();
+                const auto *lhs = pop();
+                push(step.op == TOK_GREATER_THAN ? *lhs > *rhs : *lhs < *rhs);
+                break;
             }
-            break;
             case TOK_EXISTS:
             {
-                DomNode* exists = stack.back();
-                stack.pop_back();
-
-                DomNode* val = stack.back();
-
-                if (val->get_type() == DOM_NODE_TYPE_INVALID)
-                {
-                    val->set_bool(!exists->get_bool());
-                }
-                else {
-                    val->set_bool(exists->get_bool());
-                }
-
-                dom_node_allocator.delete_object(exists);
+                const bool expected = pop()->get_bool();
+                push((pop()->get_type() != DOM_NODE_TYPE_INVALID) == expected);
+                break;
             }
-            break;
             case TOK_AND:
-            {
-                DomNode* result = stack.back();
-                int count = result->get_double();
-                stack.pop_back();
-
-                result->set_bool(true);
-                while (count--)
-                {
-                    auto v = stack.back();
-                    stack.pop_back();
-                    if (v->get_bool() == false)
-                    {
-                        result->set_bool(false);
-                    }
-                    dom_node_allocator.delete_object(v);
-                }
-                stack.push_back(result);
-            }
-            break;
             case TOK_OR:
-            {
-                DomNode* result = stack.back();
-                int count = result->get_double();
-                stack.pop_back();
-
-                result->set_bool(false);
-                while (count--)
+                if (!step.jump)
                 {
-                    auto v = stack.back();
-                    stack.pop_back();
-
-                    if (v->get_bool() == true)
+                    // Callers can also provide the original counted postfix
+                    // instructions directly, without parser-generated jumps.
+                    const size_t count = static_cast<size_t>(pop()->get_double());
+                    const size_t first = stack.size() - count;
+                    bool result = step.op == TOK_AND;
+                    for (size_t i = first; i < stack.size(); ++i)
                     {
-                        result->set_bool(true);
+                        if (stack[i]->get_bool() != result)
+                        {
+                            result = !result;
+                            break;
+                        }
                     }
-                    dom_node_allocator.delete_object(v);
+                    stack.resize(first);
+                    push(result);
                 }
-                stack.push_back(result);
-            }
-            break;
+                else if (stack.back()->get_bool() == (step.op == TOK_OR))
+                    pc = step.jump;
+                else
+                    stack.pop_back();
+                break;
             case TOK_TYPE:
             {
-                DomNode* type_str = stack.back();
-                stack.pop_back();
-
-                DomNode* field = stack.back();
-                stack.pop_back();
-
-                DomNode* result = dom_node_allocator.make();
-                result->set_bool(false);
-                if (strncmp(type_str->get_string(), "bool", 4) == 0)
-                {
-                    if (field->get_type() == DOM_NODE_TYPE_BOOL)
-                    {
-                        result->set_bool(true);
-                    }
-                }
-                else if (strncmp(type_str->get_string(), "number", 6) == 0)
-                {
-                    if (field->is_numeric() && (field->get_type() != DOM_NODE_TYPE_BOOL))
-                    {
-                        result->set_bool(true);
-                    }
-                }
-                else if (strncmp(type_str->get_string(), "string", 6) == 0)
-                {
-                    if (field->is_string())
-                    {
-                        result->set_bool(true);
-                    }
-                }
-                else if (strncmp(type_str->get_string(), "array", 5) == 0)
-                {
-                    if (field->get_type() == DOM_NODE_TYPE_ARRAY)
-                    {
-                        result->set_bool(true);
-                    }
-                }
-                else if (strncmp(type_str->get_string(), "object", 6) == 0)
-                {
-                    if (field->get_type() == DOM_NODE_TYPE_OBJECT)
-                    {
-                        result->set_bool(true);
-                    }
-                }
-                else if (strncmp(type_str->get_string(),"null", 4) == 0)
-                {
-                    if (field->get_type() == DOM_NODE_TYPE_NULL)
-                    {
-                        result->set_bool(true);
-                    }
-                }
-                dom_node_allocator.delete_object(type_str);
-                dom_node_allocator.delete_object(field);
-                stack.push_back(result);
+                const auto *type = pop()->get_string();
+                push(type_matches(*pop(), type));
+                break;
             }
-            break;
             case TOK_STARTS_WITH:
             {
-                DomNode* val = stack.back();
-                stack.pop_back();
-
-                DomNode* field = stack.back();
-                stack.pop_back();
-
-                DomNode* result = dom_node_allocator.make();
-                if (field->is_string())
-                {
-                    std::string field_string = field->get_string();
-                    if (field_string.rfind(val->get_string(), 0) == 0)
-                    {
-                        result->set_bool(true);
-                    }
-                    else
-                    {
-                        result->set_bool(false);
-                    }
-                }
-                else
-                {
-                    result->set_bool(false);
-                }
-
-                dom_node_allocator.free(field);
-                dom_node_allocator.free(val);
-                stack.push_back(result);
+                const auto *prefix = pop();
+                const auto *value = pop();
+                const auto length = prefix->get_string_length();
+                push(value->is_string() && value->get_string_length() >= length &&
+                     memcmp(value->get_string(), prefix->get_string(), length) == 0);
+                break;
             }
-            break;
             case TOK_IN:
-            {
-                DomNode *lenvar = stack.back();
-                size_t length = lenvar->get_double();
-
-                stack.pop_back();
-                dom_node_allocator.delete_object(lenvar);
-
-                DomNode* field = stack[stack.size()-(length+1)];
-                DomNode* result = dom_node_allocator.make();
-
-                result->set_bool(false);
-                while (length--)
-                {
-                    DomNode* val = stack.back();
-                    stack.pop_back();
-
-                    if (*field == *val)
-                    {
-                        result->set_bool(true);
-                    }
-                    dom_node_allocator.delete_object(val);
-                }
-
-                stack.pop_back();
-                dom_node_allocator.delete_object(field);
-
-                stack.push_back(result);
-            }
-            break;
             case TOK_NIN:
             {
-                DomNode* result = stack.back();
-                size_t length = result->get_double();
-                stack.pop_back();
-
-                DomNode* field = stack[stack.size() - (length + 1)];
-
-                result->set_bool(true);
-                while (length--)
+                const auto count = static_cast<size_t>(pop()->get_double());
+                const auto field = stack.size() - count - 1;
+                bool found = false;
+                for (size_t i = field + 1; i < stack.size(); ++i)
                 {
-                    DomNode* val = stack.back();
-                    stack.pop_back();
-
-                    if (*field == *val)
+                    if (*stack[field] == *stack[i])
                     {
-                        result->set_bool(false);
+                        found = true;
+                        break;
                     }
-                    dom_node_allocator.delete_object(val);
                 }
-
-                stack.pop_back();
-                dom_node_allocator.delete_object(field);
-                stack.push_back(result);
+                stack.resize(field);
+                push(found == (step.op == TOK_IN));
+                break;
             }
-            break;
             case TOK_NOT:
-            {
-                DomNode* val = stack.back();
-                val->set_bool(!val->get_bool());
-            }
-            break;
+                push(!pop()->get_bool());
+                break;
             case TOK_REGEX:
             {
-                DomNode* field = stack.back();
-                if (field->is_string())
-                {
-                    std::smatch base_match;
-                    const std::regex reg = *tok.regex;
-                    std::string str = field->get_string();
-                    field->set_bool(std::regex_match(str, base_match, reg));
-                }
-                else
-                {
-                    field->set_bool(false);
-                }
+                const auto *value = pop();
+                push(value->is_string() && std::regex_match(value->get_string(), *step.regex));
+                break;
             }
-            break;
-            case TOK_RH_BRACE:
-            case TOK_LH_BRACE:
-            case TOK_LH_BRACKET:
-            case TOK_RH_BRACKET:
-            case TOK_COLON:
-            case TOK_PERIOD:
-            case TOK_COMMA:
-            case TOK_EOF:
-            break;
+            default:
+                break;
             }
         }
-
-        bool result = stack.back()->get_bool();
-        while(stack.size()) {
-            dom_node_allocator.delete_object(stack.back());
-            stack.pop_back();
-        }
-        return result;
-    }
-
-    void QueryExecutor::print_stack() {
-        for (auto it = stack.begin(); it != stack.end(); ++it) {
-            std::cout << (*it)->stringify() << std::endl;
-        }
+        return stack.back()->get_bool();
     }
 }

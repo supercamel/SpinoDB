@@ -66,54 +66,14 @@ namespace Spino
 
     DomNode &DomNode::operator=(DomNode &other)
     {
+        if (this == &other)
+            return *this;
+        destroy();
         type = other.type;
         value = other.value;
         other.type = DOM_NODE_TYPE_INVALID;
         other.value.u = 0;
         return *this;
-    }
-
-    bool DomView::is_numeric() const
-    {
-        switch (type)
-        {
-        case DOM_NODE_TYPE_DOUBLE:
-        case DOM_NODE_TYPE_INT:
-        case DOM_NODE_TYPE_UINT:
-        case DOM_NODE_TYPE_BOOL:
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    bool DomView::is_string() const
-    {
-        switch (type)
-        {
-        case DOM_NODE_TYPE_LONG_STRING:
-        case DOM_NODE_TYPE_SHORT_STRING:
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    double DomView::get_numeric_as_double() const
-    {
-        switch (type)
-        {
-        case DOM_NODE_TYPE_DOUBLE:
-            return value.d;
-        case DOM_NODE_TYPE_INT:
-            return value.i;
-        case DOM_NODE_TYPE_UINT:
-            return value.u;
-        case DOM_NODE_TYPE_BOOL:
-            return value.b;
-        default:
-            return 0;
-        }
     }
 
     // assignment operator
@@ -122,6 +82,30 @@ namespace Spino
         type = other.type;
         value = other.value;
         return *this;
+    }
+
+    // Distinct integers can round to the same double. In a tie above the
+    // safe-integer range both operands are integral, including any double.
+    int DomView::compare_large_numbers(const DomView &other, double rounded) const
+    {
+        if (type == DOM_NODE_TYPE_DOUBLE && other.type == DOM_NODE_TYPE_DOUBLE)
+            return 0;
+        if (rounded < 0)
+        {
+            const auto a = type == DOM_NODE_TYPE_INT ? value.i : static_cast<int64_t>(rounded);
+            const auto b = other.type == DOM_NODE_TYPE_INT ? other.value.i : static_cast<int64_t>(rounded);
+            return (a > b) - (a < b);
+        }
+        // UINT64_MAX rounds up to 2^64, outside the range of uint64_t.
+        if (rounded == 0x1p64)
+            return (type == DOM_NODE_TYPE_DOUBLE) - (other.type == DOM_NODE_TYPE_DOUBLE);
+        auto exact = [rounded](const DomView &v) -> uint64_t {
+            if (v.type == DOM_NODE_TYPE_UINT)
+                return v.value.u;
+            return v.type == DOM_NODE_TYPE_INT ? static_cast<uint64_t>(v.value.i) : static_cast<uint64_t>(rounded);
+        };
+        const auto a = exact(*this), b = exact(other);
+        return (a > b) - (a < b);
     }
 
     bool DomView::operator==(const DomView &other) const
@@ -136,7 +120,9 @@ namespace Spino
         }
         else if (is_numeric() && other.is_numeric())
         {
-            return get_numeric_as_double() == other.get_numeric_as_double();
+            const double a = get_numeric_as_double();
+            return a == other.get_numeric_as_double() &&
+                   ((a > -0x1p53 && a < 0x1p53) || compare_large_numbers(other, a) == 0);
         }
         else if (is_string() && other.is_string())
         {
@@ -147,15 +133,7 @@ namespace Spino
                 return false;
             }
 
-            for(uint32_t i = 0; i < len_a; i++)
-            {
-                if (get_string()[i] != other.get_string()[i])
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            return memcmp(get_string(), other.get_string(), len_a) == 0;
         }
         return false;
     }
@@ -164,7 +142,7 @@ namespace Spino
     {
         if (is_numeric() && other.is_numeric())
         {
-            return get_numeric_as_double() >= other.get_numeric_as_double();
+            return other < *this || *this == other;
         }
         else if (is_string() && other.is_string())
         {
@@ -177,7 +155,7 @@ namespace Spino
     {
         if (is_numeric() && other.is_numeric())
         {
-            return get_numeric_as_double() <= other.get_numeric_as_double();
+            return *this < other || *this == other;
         }
         else if (is_string() && other.is_string())
         {
@@ -190,7 +168,7 @@ namespace Spino
     {
         if (is_numeric() && other.is_numeric())
         {
-            return get_numeric_as_double() > other.get_numeric_as_double();
+            return other < *this;
         }
         else if (is_string() && other.is_string())
         {
@@ -198,20 +176,6 @@ namespace Spino
         }
         return false;
     }
-
-    bool DomView::operator<(const DomView &other) const
-    {
-        if (is_numeric() && other.is_numeric())
-        {
-            return get_numeric_as_double() < other.get_numeric_as_double();
-        }
-        else if (is_string() && other.is_string())
-        {
-            return strcmp(get_string(), other.get_string()) < 0;
-        }
-        return false;
-    }
-
 
     bool DomView::equals(DomView* other) const
     {
@@ -237,6 +201,11 @@ namespace Spino
         return (DomObject *)(value.ptr);
     }
 
+    const DomView* DomView::find_member(const char* name) const
+    {
+        return type == DOM_NODE_TYPE_OBJECT ? get_object()->find_member(name) : nullptr;
+    }
+
     bool DomView::has_member(const std::string &name) const
     {
         return get_object()->has_member(name.c_str());
@@ -254,7 +223,7 @@ namespace Spino
         }
     }
 
-    const DomView &DomView::get_element(uint32_t index) const
+    const DomView &DomView::get_element(size_t index) const
     {
         if (type == DOM_NODE_TYPE_ARRAY)
         {
@@ -316,9 +285,10 @@ namespace Spino
 
     DomNode* DomNode::from_json(const std::string& json)
     {
-        Parser parser;
-        DomNode* node = parser.parse(json);
-        return node;
+        // Parsing transfers the root to the caller. Reuse only the SAX
+        // reader's scratch storage and the empty stack on successive calls.
+        thread_local Parser parser;
+        return parser.parse(json);
     }
 
     DomNode* DomNode::from_json_file(const std::string& json) 
@@ -413,7 +383,7 @@ namespace Spino
 
     void DomNode::set_null()
     {
-        type = DOM_NODE_TYPE_NULL;
+        destroy();
     }
 
     void DomNode::copy(const DomView *other)
@@ -469,7 +439,7 @@ namespace Spino
             {
                 DomNode *n = dom_node_allocator.make();
                 n->copy(&(it.get_value()));
-                self->append(strdup(it.get_key()), n);
+                self->append(it.get_key(), n);
             }
         }
         else if(other_type == DOM_NODE_TYPE_NULL)
@@ -490,26 +460,11 @@ namespace Spino
         case DOM_NODE_TYPE_OBJECT: // object
         {
             char typec = fin.get();
-            while((typec != 0x00) && (!fin.eof()))
+            while (typec != 0 && fin)
             {
                 DomNode *child = dom_node_allocator.make();
-                char* key_string = new char[8];
-                uint32_t len = 0;
-                uint32_t available = 8;
-                char c;
-                do {
-                    c = fin.get();
-                    key_string[len++] = c;
-                    if (len >= available)
-                    {
-                        if(fin.eof()) {
-                            break;
-                        }
-                        available *= 2;
-                        key_string = (char*)realloc(key_string, available);
-                    }
-                }
-                while (c != 0x00);
+                std::string key;
+                std::getline(fin, key, '\0');
 
                 if(typec == DOM_NODE_TYPE_ARRAY) {
                     child->set_array();
@@ -518,7 +473,7 @@ namespace Spino
                     child->set_object();
                 }
                 child->from_not_bson(fin, (DOM_NODE_TYPE)typec);
-                get_object()->append(key_string, child);
+                add_member(key, child);
                 typec = fin.get(); 
             } 
         }
@@ -527,7 +482,7 @@ namespace Spino
         case DOM_NODE_TYPE_ARRAY: // array
         {
             char typec = fin.get();
-            while((typec != 0x00) && (!fin.eof()))
+            while (typec != 0 && fin)
             {
                 DomNode *child = dom_node_allocator.make();
                 fin.get();
@@ -568,33 +523,23 @@ namespace Spino
         }
         break;
         case DOM_NODE_TYPE_LONG_STRING:
-        {
-            fin.read((char *)&value.str.len, 4);
-            char *pstr = (char*)malloc(value.str.len + 1);
-            if (pstr == nullptr)
-            {
-                throw std::bad_alloc();
-            }
-            fin.read(pstr, value.str.len);
-            pstr[value.str.len] = 0;
-            value.str.str = pstr;
-            type = DOM_NODE_TYPE_LONG_STRING;
-        }
-        break;
         case DOM_NODE_TYPE_SHORT_STRING:
         {
-            fin.read((char *)&value.sstr.len, 1);
-            if(value.sstr.len > MAX_SHORT_STRING_LEN) {
-                value.sstr.len = MAX_SHORT_STRING_LEN;
-            }
-            fin.read(value.sstr.str, value.sstr.len);
-            value.sstr.str[value.sstr.len] = 0;
-            type = DOM_NODE_TYPE_SHORT_STRING;
+            uint32_t length = 0;
+            if (node_type == DOM_NODE_TYPE_SHORT_STRING)
+                length = static_cast<unsigned char>(fin.get());
+            else
+                fin.read(reinterpret_cast<char*>(&length), sizeof(length));
+            std::string text(length, '\0');
+            fin.read(text.data(), length);
+            set_string(text.c_str(), length, true);
+            break;
         }
-        break;
         case DOM_NODE_TYPE_NULL:
-        break;
+            set_null();
+            break;
         default:
+            fin.setstate(std::ios::failbit);
             break;
         }
     }
@@ -608,11 +553,8 @@ namespace Spino
             for (auto it = get_object()->member_begin(); it != get_object()->member_end(); it++)
             {
                 buff.push_back(it.get_value().get_type());
-                //buff.insert(buff.end(), it.get_key().begin(), it.get_key().end());
-                for(size_t i = 0; i < strlen(it.get_key()); i++) {
-                    buff.push_back(it.get_key()[i]);
-                }
-                buff.push_back(0x00);
+                const auto *key = it.get_key();
+                buff.insert(buff.end(), key, key + strlen(key) + 1);
                 it.get_value().to_not_bson_buff(buff);
             }
             buff.push_back(0x00);
@@ -830,11 +772,11 @@ namespace Spino
         type = DOM_NODE_TYPE_NULL;
     }
 
-    void DomNode::add_member(const std::string &name, DomNode *node)
+    void DomNode::add_member(const char *name, DomNode *node)
     {
         if (type == DOM_NODE_TYPE_OBJECT)
         {
-            get_object()->append(strdup(name.c_str()), node);
+            get_object()->append(name, node);
         }
         else
         {
@@ -878,7 +820,7 @@ namespace Spino
         }
     }
 
-    DomNode* DomNode::get_element_node(uint32_t index)
+    DomNode* DomNode::get_element_node(size_t index)
     {
         if (type == DOM_NODE_TYPE_ARRAY)
         {
@@ -916,6 +858,6 @@ namespace Spino
         return iter;
     }
 
-    DomNodeAllocatorType dom_node_allocator;
+    SPINO_POOL_STORAGE DomNodeAllocatorType dom_node_allocator;
 
 }

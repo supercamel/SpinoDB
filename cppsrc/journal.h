@@ -18,24 +18,28 @@ namespace Spino
 
         void append(const std::string &cmd)
         {
-            if (enabled == true)
-            {
-                std::fstream f(path, std::fstream::out | std::fstream::app);
+            append(cmd.data(), cmd.size());
+        }
 
-                if (f.is_open())
-                {
-                    f << cmd << std::endl;
-                    f.close();
-                }
-                else
-                {
-                    std::cout << "SpinoDB:: Error writing to journal" << std::endl;
-                }
+        void append(const char *cmd, size_t length)
+        {
+            if (!enabled)
+                return;
+            if (!output.is_open())
+                output.open(path, std::ios::out | std::ios::app);
+            // Keep each record visible immediately, including to other readers.
+            output.write(cmd, length).put('\n').flush();
+            if (!output)
+            {
+                output.close();
+                std::cout << "SpinoDB:: Error writing to journal" << std::endl;
             }
         }
 
         void set_enabled(bool e)
         {
+            if (!e && output.is_open())
+                output.close();
             enabled = e;
         }
 
@@ -46,6 +50,8 @@ namespace Spino
 
         void set_path(const std::string &_path)
         {
+            if (output.is_open() && path != _path)
+                output.close();
             path = _path;
         }
 
@@ -55,6 +61,7 @@ namespace Spino
         }
 
     private:
+        std::ofstream output;
         std::string path;
         bool enabled;
     };

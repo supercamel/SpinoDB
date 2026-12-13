@@ -1,4 +1,5 @@
 #include "cursor_private.h"
+#include <new>
 
 #include "document_viewer_private.h"
 G_BEGIN_DECLS
@@ -10,7 +11,7 @@ G_DEFINE_TYPE(SpinoCursor, spino_cursor, G_TYPE_OBJECT)
 static void spino_cursor_finalize(GObject* object) 
 {
     SpinoCursor* self = (SpinoCursor*)(object);
-    self->priv.reset();
+    std::destroy_at(&self->priv);
     G_OBJECT_CLASS(spino_cursor_parent_class)->finalize(object);
 }
 
@@ -23,7 +24,7 @@ static void spino_cursor_class_init(SpinoCursorClass* klass)
 
 static void spino_cursor_init(SpinoCursor* self) 
 {
-   
+    new (&self->priv) std::shared_ptr<Spino::Cursor>();
 }
 
 SpinoCursor* spino_cursor_new(shared_ptr<Spino::Cursor> cursor)
@@ -40,8 +41,11 @@ const gchar* spino_cursor_next(SpinoCursor* self)
 
 SpinoDocView* spino_cursor_next_view(SpinoCursor* self)
 {
+    auto *row = self->priv->next_dom();
+    if (!row)
+        return nullptr;
     SpinoDocView* nxt = (SpinoDocView*)g_object_new(SPINO_TYPE_DOCVIEW, NULL);
-    nxt->priv = self->priv->next_dom();
+    nxt->priv = row;
     return nxt;
 }
 
@@ -50,12 +54,12 @@ gboolean spino_cursor_has_next(SpinoCursor* self)
     return self->priv->has_next();
 }
 
-void spino_cursor_set_limit(SpinoCursor* self, guint limit)
+void spino_cursor_set_limit(SpinoCursor* self, gsize limit)
 {
     self->priv->set_limit(limit);
 }
 
-guint spino_cursor_count(SpinoCursor* self)
+gsize spino_cursor_count(SpinoCursor* self)
 {
     return self->priv->count();
 }

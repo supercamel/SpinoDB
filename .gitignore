@@ -1,2 +1,5 @@
 *.swp
 cppsrc/*.swp
+
+/build/
+/node_modules/

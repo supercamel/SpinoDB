@@ -33,17 +33,32 @@ using namespace std;
 namespace Spino
 {
 
-    typedef std::list<DomNode*> ContainerType;
-	typedef ContainerType::iterator NodeListIterator;
-	typedef std::multimap<DomView, NodeListIterator, std::less<DomView>> IndexType;
+#ifdef __cpp_lib_memory_resource
+    // Store the list and tree nodes separately from the document fields.
+    inline std::pmr::memory_resource *row_pool()
+    {
+        static SPINO_POOL_STORAGE std::pmr::unsynchronized_pool_resource pool;
+        return &pool;
+    }
+    using ContainerType = std::pmr::list<DomNode*>;
+    using IndexType = std::pmr::multimap<DomView, ContainerType::iterator>;
+#else
+    using ContainerType = std::list<DomNode*>;
+    using IndexType = std::multimap<DomView, ContainerType::iterator>;
+#endif
+    using NodeListIterator = ContainerType::iterator;
 	typedef IndexType::const_iterator IndexIterator;
 	typedef std::pair<IndexIterator, IndexIterator> IndexIteratorRange;
 
     class Index {
         public:
-            Index(std::string field_name) : field_name(field_name) {}
+            Index(const std::string &name) : field_name(name) {}
             std::string field_name;
+#ifdef __cpp_lib_memory_resource
+            IndexType index{row_pool()};
+#else
             IndexType index;
+#endif
     };
 
 
@@ -52,7 +67,7 @@ namespace Spino
 	public:
 		parse_error()
 		{
-			msg = nullptr;
+			msg = "Query parse error";
 		}
 
 		parse_error(std::string _msg)
@@ -161,12 +176,14 @@ namespace Spino
 			regex = nullptr;
 		}
 
+		void set_number(DomNode &out) const;
 		TOKEN token;
-		const char* raw;
-		size_t len;
-		double value;
+		const char* raw = nullptr;
+		size_t len = 0;
+		double value = 0;
 		shared_ptr<std::regex> regex;
 		bool string_needs_unescape = false;
+		size_t jump = 0;
 	};
 
 	/**
@@ -180,9 +197,12 @@ namespace Spino
 		QueryParser(const std::vector<Index> &indicies, const std::string& query_string);
 
 		std::vector<Token>* parse_query(IndexIteratorRange &range);
+		const Index& scan_index() const { return selected ? *selected : indicies.front(); }
 
 	private:
 		uint32_t cursor = 0;
+		Token lookahead{TOK_EOF};
+		bool has_lookahead = false;
 
 		const char *cursor_ptr()
 		{
@@ -205,18 +225,18 @@ namespace Spino
 		Token peek();
 		inline Token lex();
 
-		void parse_expression();
-		void parse_basic_comparison();
+		void parse_expression(bool allow_index);
+		Token expect(TOKEN type, const char* message);
 		void parse_operator_expression();
 		void parse_literal();
 		void parse_literal_list();
 
-		DomNode* token_literal_to_node(Token t);
+		void select_index(const Token& field, size_t operand);
 
 		const std::vector<Index> &indicies;
 		const std::string query_string;
 		IndexIteratorRange range;
-		bool index_resolved;
+		const Index *selected = nullptr;
 
 		std::vector<Token> instructions;
 	};

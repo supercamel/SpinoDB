@@ -16,7 +16,7 @@ SpinoDatabase* spino_database_new();
  * spino_database_execute:
  * @self: The database object
  * @command: The command to execute
- * Returns: (transfer full): The result of the command
+ * Returns: (transfer full) (nullable): The command result or %NULL on exception.
  */
 gchar* spino_database_execute(SpinoDatabase* self, const gchar* command);
 
@@ -50,12 +50,14 @@ void spino_database_drop_collection(SpinoDatabase* self, const gchar* name);
  * @path: the path to the database file
  */
 void spino_database_save(SpinoDatabase* self, const gchar* path);
+gboolean spino_database_save_checked(SpinoDatabase* self, const gchar* path, GError** error);
 
 /**
  * spino_database_load:
  * @self: the self
  */
 void spino_database_load(SpinoDatabase* self, const gchar* path);
+gboolean spino_database_load_checked(SpinoDatabase* self, const gchar* path, GError** error);
 
 /**
  * spino_database_enable_journal:
@@ -91,7 +93,7 @@ void spino_database_set_bool_value(SpinoDatabase* self, const gchar* key, gboole
  * @key: the key
  * @value: the value to set
  */
-void spino_database_set_int_value(SpinoDatabase* self, const gchar* key, gint value);
+void spino_database_set_int_value(SpinoDatabase* self, const gchar* key, gint64 value);
 
 /**
  * spino_database_set_uint_value:
@@ -99,7 +101,7 @@ void spino_database_set_int_value(SpinoDatabase* self, const gchar* key, gint va
  * @key: the key
  * @value: the value to set
  */
-void spino_database_set_uint_value(SpinoDatabase* self, const gchar* key, guint value);
+void spino_database_set_uint_value(SpinoDatabase* self, const gchar* key, guint64 value);
 
 
 /**
@@ -131,14 +133,14 @@ gboolean spino_database_get_bool_value(SpinoDatabase* self, const gchar* key);
  * @self: the self
  * @key: the key
  */
-int spino_database_get_int_value(SpinoDatabase* self, const gchar* key);
+gint64 spino_database_get_int_value(SpinoDatabase* self, const gchar* key);
 
 /**
  * spino_database_get_uint_value:
  * @self: the self
  * @key: the key
  */
-guint spino_database_get_uint_value(SpinoDatabase* self, const gchar* key);
+guint64 spino_database_get_uint_value(SpinoDatabase* self, const gchar* key);
 
 /**
  * spino_database_get_double_value:
@@ -153,7 +155,7 @@ double spino_database_get_double_value(SpinoDatabase* self, const gchar* key);
  * @key: the key
  * Returns: (transfer full): the string value
  */
-const gchar* spino_database_get_string_value(SpinoDatabase* self, const gchar* key);
+gchar* spino_database_get_string_value(SpinoDatabase* self, const gchar* key);
 
 /**
  * spino_database_has_key:

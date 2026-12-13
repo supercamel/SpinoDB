@@ -1,6 +1,13 @@
 #ifndef OBJECT_POOL_ALLOCATOR_H
 #define OBJECT_POOL_ALLOCATOR_H
 
+// Node workers have independent heaps and may run the addon concurrently.
+#ifdef SPINO_NODE
+#define SPINO_POOL_STORAGE thread_local
+#else
+#define SPINO_POOL_STORAGE
+#endif
+
 #include <new>
 #include <cstdint>
 #include <vector>

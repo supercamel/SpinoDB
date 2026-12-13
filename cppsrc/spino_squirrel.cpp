@@ -26,6 +26,7 @@
 #include "sqstdstring.h"
 #include "sqstdsystem.h"
 #include <stdarg.h>
+#include <limits>
 #include <iostream>
 using namespace std;
 
@@ -72,6 +73,17 @@ function stringify(v) {
 )";
 
 namespace Spino {
+    static void pushNumber(HSQUIRRELVM vm, const DomView& value)
+    {
+        if (value.get_type() == DOM_NODE_TYPE_INT)
+            sq_pushinteger(vm, value.get_int());
+        else if (value.get_type() == DOM_NODE_TYPE_UINT &&
+                 value.get_uint() <= static_cast<uint64_t>(std::numeric_limits<SQInteger>::max()))
+            sq_pushinteger(vm, static_cast<SQInteger>(value.get_uint()));
+        else
+            sq_pushfloat(vm, value.get_numeric_as_double());
+    }
+
     void squirrelPushJsonObj(HSQUIRRELVM vm, const DomView* jsonObj) {
         sq_newtable(vm);
 
@@ -89,12 +101,7 @@ namespace Spino {
                 sq_newslot(vm, -3, false);
             }
             else if(itr.get_value().is_numeric()) {
-                if(itr.get_value().get_type() == DOM_NODE_TYPE_INT) {
-                    sq_pushinteger(vm, itr.get_value().get_int());
-                }
-                else {
-                    sq_pushfloat(vm, itr.get_value().get_double());
-                }
+                pushNumber(vm, itr.get_value());
                 sq_newslot(vm, -3, false);
             }
             else if(itr.get_value().get_type() == DOM_NODE_TYPE_ARRAY) { 
@@ -130,12 +137,7 @@ namespace Spino {
                 sq_arrayappend(vm, -2);
             }
             else if(iter->is_numeric()) {
-                if(iter->get_type() == DOM_NODE_TYPE_INT) {
-                    sq_pushinteger(vm, iter->get_int());
-                }
-                else {
-                    sq_pushfloat(vm, iter->get_double());
-                }
+                pushNumber(vm, *iter);
                 sq_arrayappend(vm, -2);
             }
             else if(iter->get_type() == DOM_NODE_TYPE_ARRAY) { 

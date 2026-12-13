@@ -1,9 +1,6 @@
 #include "CursorWrapper.h"
 
-
-Napi::Value dom_node_to_napi_value(Napi::Env env, const Spino::DomView* node);
-
-Napi::FunctionReference* CursorWrapper::constructor;
+using namespace Binding;
 
 Napi::Object CursorWrapper::Init(Napi::Env env, Napi::Object exports)
 {
@@ -17,108 +14,76 @@ Napi::Object CursorWrapper::Init(Napi::Env env, Napi::Object exports)
                         InstanceMethod("setLimit", &CursorWrapper::setLimit),
                         InstanceMethod("toArray", &CursorWrapper::toArray)
                     });
-
-    constructor = new Napi::FunctionReference();
-    *constructor = Napi::Persistent(func);
-    env.SetInstanceData(constructor);
-
+    env.GetInstanceData<Constructors>()->cursor = Napi::Persistent(func);
     return exports;
 }
 
 CursorWrapper::CursorWrapper(const Napi::CallbackInfo &info)
     : Napi::ObjectWrap<CursorWrapper>(info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
     if (info.Length() != 1 || !info[0].IsExternal())
-    {
-        Napi::TypeError::New(env, "External expected").ThrowAsJavaScriptException();
-    }
-
-    this->cursor = *info[0].As<Napi::External<shared_ptr<Spino::Cursor>>>().Data();
+        throw Napi::TypeError::New(info.Env(), "Use find() to obtain a cursor");
+    handle = *info[0].As<Napi::External<CursorHandle>>().Data();
 }
 
-CursorWrapper::~CursorWrapper()
+Spino::Cursor &CursorWrapper::get(Napi::Env env) const
 {
+    auto revision = handle.owner.revision.lock();
+    if (!revision || *revision != handle.version)
+        throw Napi::Error::New(env, "Collection changed, run find() again");
+    return *handle.cursor;
 }
 
 Napi::Value CursorWrapper::next(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (this->cursor->has_next())
-    {
-        return dom_node_to_napi_value(env, this->cursor->next_dom());
-    }
-    else
-    {
-        return env.Null();
-    }
+    arity(info, 0);
+    return toJS(info.Env(), get(info.Env()).next_dom());
 }
 
 Napi::Value CursorWrapper::hasNext(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    return Napi::Boolean::New(env, this->cursor->has_next());
+    arity(info, 0);
+    return Napi::Boolean::New(info.Env(), get(info.Env()).has_next());
 }
 
 Napi::Value CursorWrapper::count(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    return Napi::Number::New(env, this->cursor->count());
+    arity(info, 0);
+    return jsInteger(info.Env(), get(info.Env()).count());
 }
 
 Napi::Value CursorWrapper::setLimit(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsNumber())
-    {
-        Napi::TypeError::New(env, "Number expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::Number limit = info[0].As<Napi::Number>();
-
-    this->cursor->set_limit(limit.Int32Value());
-
-    return env.Null();
+    arity(info, 1);
+    get(info.Env()).set_limit(limit(info[0]));
+    return info.This();
 }
 
 Napi::Value CursorWrapper::toArray(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
+    arity(info, 0);
+    auto env = info.Env();
+    auto &cursor = get(env);
+    auto result = Napi::Array::New(env);
+    uint32_t i = 0;
+    if (!cursor.has_next())
+        return result;
 
-    Napi::Array array = Napi::Array::New(env);
-
-    int i = 0;
-    while (this->cursor->has_next())
+    // Keep only the first row's field names alive across handle scopes.
+    ResultKeys keys;
+    auto *first = cursor.next_dom();
+    const auto end = first->member_end();
+    for (auto it = first->member_begin(); it != end && keys.count < keys.capacity; ++it)
     {
-        auto obj = dom_node_to_napi_value(env, this->cursor->next_dom());
-        array[i++] = obj;
+        keys.names[keys.count] = it.get_key();
+        keys.keys[keys.count++] = Napi::String::New(env, it.get_key());
     }
-
-    return array;
-}
-
-Napi::Value CursorWrapper::runScript(const Napi::CallbackInfo &info)
-{
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
+    result.Set(i++, toJS(env, first, &keys));
+    while (cursor.has_next())
     {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
+        Napi::HandleScope chunk(env);
+        for (size_t n = 0; n < 32 && cursor.has_next(); ++n)
+            result.Set(i++, toJS(env, cursor.next_dom(), &keys));
     }
-
-    Napi::String data = info[0].As<Napi::String>();
-
-    return Napi::String::New(env, this->cursor->run_script(data.Utf8Value()));
+    return result;
 }

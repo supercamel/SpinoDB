@@ -1,95 +1,7 @@
 #include "CollectionWrapper.h"
 #include "CursorWrapper.h"
 
-Napi::FunctionReference *CollectionWrapper::constructor;
-
-Spino::DomNode* napi_value_to_dom_node(Napi::Value value) {
-    Napi::Env env = value.Env();
-    Napi::HandleScope scope(env);
-
-    Spino::DomNode* node = Spino::dom_node_allocator.make();
-
-    if(value.IsObject()) {
-        node->set_object();
-        Napi::Object obj = value.As<Napi::Object>();
-        Napi::Array keys = obj.GetPropertyNames();
-        for (unsigned int i = 0; i < keys.Length(); i++) {
-            Napi::Value key = keys.Get(i);
-            Napi::Value val = obj.Get(key);
-
-            Spino::DomNode* child = napi_value_to_dom_node(val);
-            node->add_member(key.As<Napi::String>().Utf8Value(), child);
-        }
-    }
-    else if(value.IsArray()) {
-        node->set_array();
-        Napi::Array arr = value.As<Napi::Array>();
-        for (unsigned int i = 0; i < arr.Length(); i++) {
-            Napi::Value val = arr.Get(i);
-
-            Spino::DomNode* child = napi_value_to_dom_node(val);
-            node->push_back(child);
-        }
-    }
-    else if(value.IsString()) {
-        std::string sval = value.As<Napi::String>().Utf8Value();
-        node->set_string(sval.c_str(), sval.length(), true);
-    }
-    else if(value.IsNumber()) {
-        node->set_double(value.As<Napi::Number>().DoubleValue());
-    }
-    else if(value.IsBoolean()) {
-        node->set_bool(value.As<Napi::Boolean>().Value());
-    }
-
-    return node;
-}
-
-Napi::Value dom_node_to_napi_value(Napi::Env env, const Spino::DomView* node) {
-    switch(node->get_type()) {
-        case Spino::DOM_NODE_TYPE_OBJECT:
-        {
-            Napi::Object obj = Napi::Object::New(env);
-            for(auto it = node->member_begin(); it != node->member_end(); it++) {
-                auto key = it.get_key();
-                const Spino::DomView* val = &it.get_value();
-
-                //cout << key << ":" << val->stringify() << endl;
-                obj.Set(key, dom_node_to_napi_value(env, val));
-            }
-            return obj;
-        }
-        case Spino::DOM_NODE_TYPE_ARRAY:
-        {
-            Napi::Array arr = Napi::Array::New(env);
-            size_t count = 0;
-            for(auto it = node->element_begin(); it != node->element_end(); it++) {
-                arr[count++] = dom_node_to_napi_value(env, &it.get_value());
-            }
-            return arr;
-        }
-        case Spino::DOM_NODE_TYPE_LONG_STRING:
-        case Spino::DOM_NODE_TYPE_SHORT_STRING:
-        {
-            return Napi::String::New(env, node->get_string());
-        }
-        case Spino::DOM_NODE_TYPE_INT:
-        case Spino::DOM_NODE_TYPE_UINT:
-        case Spino::DOM_NODE_TYPE_DOUBLE:
-        {
-            return Napi::Number::New(env, node->get_numeric_as_double());
-        }
-        case Spino::DOM_NODE_TYPE_BOOL:
-        {
-            return Napi::Boolean::New(env, node->get_bool());
-        }
-        default:
-        {
-            return env.Null();
-        }
-    }
-}
-
+using namespace Binding;
 
 Napi::Object CollectionWrapper::Init(Napi::Env env, Napi::Object exports)
 {
@@ -102,255 +14,316 @@ Napi::Object CollectionWrapper::Init(Napi::Env env, Napi::Object exports)
                      InstanceMethod("findOne", &CollectionWrapper::findOne),
                      InstanceMethod("find", &CollectionWrapper::find),
                      InstanceMethod("append", &CollectionWrapper::append),
+                     InstanceMethod("appendMany", &CollectionWrapper::appendMany),
                      InstanceMethod("upsert", &CollectionWrapper::upsert),
                      InstanceMethod("update", &CollectionWrapper::update),
                      InstanceMethod("drop", &CollectionWrapper::drop),
                      InstanceMethod("size", &CollectionWrapper::size)});
-
-    constructor = new Napi::FunctionReference();
-    *constructor = Napi::Persistent(func);
-    env.SetInstanceData(constructor);
-
+    env.GetInstanceData<Constructors>()->collection = Napi::Persistent(func);
     return exports;
+}
+
+namespace
+{
+    // Bound the number of live JS handles even when reading a large array.
+    template<class F>
+    void forEachElement(Napi::Array array, F visit)
+    {
+        const auto length = array.Length();
+        for (uint32_t i = 0; i < length;)
+        {
+            Napi::HandleScope chunk(array.Env());
+            const auto end = i + std::min<uint32_t>(length - i, 32);
+            for (; i < end; ++i)
+                visit(array.Get(i));
+        }
+    }
+
+    struct Parent
+    {
+        Napi::Value value;
+        const Parent *previous;
+    };
+
+    Spino::OwnedNode fromJS(Napi::Value value, napi_valuetype type, const Parent *parent)
+    {
+        auto env = value.Env();
+        Spino::OwnedNode node(Spino::dom_node_allocator.make());
+        switch (type)
+        {
+        case napi_bigint:
+        {
+            bool exact;
+            auto n = value.As<Napi::BigInt>().Uint64Value(&exact);
+            if (exact)
+                node->set_uint(n);
+            else
+                node->set_int(integer<int64_t>(value));
+            break;
+        }
+        case napi_number:
+        {
+            const double n = value.As<Napi::Number>().DoubleValue();
+            if (!std::isfinite(n))
+                throw Napi::RangeError::New(env, "Expected a finite number");
+            if (n != std::trunc(n))
+                node->set_double(n);
+            else if (std::abs(n) > maxSafe)
+                throw Napi::RangeError::New(env, "Use BigInt for integers outside the safe range");
+            else if (n < 0)
+                node->set_int(static_cast<int64_t>(n));
+            else
+                node->set_uint(static_cast<uint64_t>(n));
+            break;
+        }
+        case napi_string:
+        {
+            Utf8 s(value);
+            node->set_string(s.data(), s.length, true);
+            break;
+        }
+        case napi_boolean:
+            node->set_bool(value.As<Napi::Boolean>().Value());
+            break;
+        case napi_object:
+        {
+            for (auto ancestor = parent; ancestor; ancestor = ancestor->previous)
+                if (ancestor->value.StrictEquals(value))
+                    throw Napi::TypeError::New(env, "Circular document");
+            const Parent current{value, parent};
+            if (value.IsArray())
+            {
+                node->set_array();
+                forEachElement(value.As<Napi::Array>(), [&](Napi::Value field) {
+                    auto child = fromJS(field, field.Type(), &current);
+                    node->push_back(child.get());
+                    child.release();
+                });
+                break;
+            }
+
+            node->set_object();
+            auto obj = value.As<Napi::Object>();
+            napi_value names;
+            NAPI_THROW_IF_FAILED_VOID(env, napi_get_all_property_names(env, obj, napi_key_own_only,
+                static_cast<napi_key_filter>(napi_key_enumerable | napi_key_skip_symbols),
+                napi_key_numbers_to_strings, &names));
+            forEachElement(Napi::Array(env, names), [&](Napi::Value key) {
+                // An earlier getter may have deleted a later property.
+                if (!obj.HasOwnProperty(key))
+                    return;
+                auto field = obj.Get(key);
+                auto fieldType = field.Type();
+                if (fieldType == napi_undefined)
+                    return;
+                Utf8 name(key);
+                if (std::memchr(name.data(), 0, name.length))
+                    throw Napi::TypeError::New(env, "Unexpected null character in field name");
+                auto child = fromJS(field, fieldType, &current);
+                node->add_member(name.data(), child.get());
+                child.release();
+            });
+            break;
+        }
+        case napi_null:
+        case napi_undefined:
+            break;
+        default:
+            throw Napi::TypeError::New(env, "Unsupported document value");
+        }
+        return node;
+    }
+
+    Spino::OwnedNode document(Napi::Value value)
+    {
+        Spino::OwnedNode node;
+        const auto type = value.Type();
+        if (type == napi_string)
+        {
+            const auto json = Utf8(value).str();
+            if (json.find('\0') != std::string::npos)
+                throw Napi::TypeError::New(value.Env(), "Unexpected null character in JSON");
+            node.reset(Spino::DomNode::from_json(json));
+        }
+        else
+        {
+            node = fromJS(value, type, nullptr);
+        }
+        if (!Spino::Collection::is_document(node.get()))
+            throw Napi::TypeError::New(value.Env(), "Expected a document with an optional unsigned integer _id");
+        return node;
+    }
+}
+
+Napi::Value Binding::toJS(Napi::Env env, const Spino::DomView *node, const ResultKeys *keys)
+{
+    if (!node)
+        return env.Null();
+    switch (node->get_type())
+    {
+        case Spino::DOM_NODE_TYPE_OBJECT:
+        {
+            auto obj = Napi::Object::New(env);
+            auto it = node->member_begin();
+            const auto end = node->member_end();
+            while (it != end)
+            {
+                Napi::HandleScope chunk(env);
+                napi_property_descriptor fields[ResultKeys::capacity];
+                size_t count = 0;
+                for (; it != end && count < ResultKeys::capacity; ++it)
+                {
+                    const char *name = it.get_key();
+                    napi_value key = nullptr;
+                    if (keys && count < keys->count && keys->names[count] == name)
+                    {
+                        key = keys->keys[count];
+                        name = nullptr;
+                    }
+                    fields[count++] = {name, key, nullptr, nullptr, nullptr,
+                                       toJS(env, &it.get_value()), napi_default_jsproperty, nullptr};
+                }
+                NAPI_THROW_IF_FAILED_VOID(env, napi_define_properties(env, obj, count, fields));
+                keys = nullptr;
+            }
+            return obj;
+        }
+        case Spino::DOM_NODE_TYPE_ARRAY:
+        {
+            auto array = Napi::Array::New(env);
+            uint32_t i = 0;
+            auto it = node->element_begin();
+            const auto end = node->element_end();
+            while (it != end)
+            {
+                Napi::HandleScope chunk(env);
+                for (size_t n = 0; n < 32 && it != end; ++n, ++it)
+                    array.Set(i++, toJS(env, &it.get_value()));
+            }
+            return array;
+        }
+        case Spino::DOM_NODE_TYPE_LONG_STRING:
+        case Spino::DOM_NODE_TYPE_SHORT_STRING:
+            return Napi::String::New(env, node->get_string(), node->get_string_length());
+        case Spino::DOM_NODE_TYPE_INT:
+            return jsInteger(env, node->get_int());
+        case Spino::DOM_NODE_TYPE_UINT:
+            return jsInteger(env, node->get_uint());
+        case Spino::DOM_NODE_TYPE_DOUBLE:
+            return Napi::Number::New(env, node->get_double());
+        case Spino::DOM_NODE_TYPE_BOOL:
+            return Napi::Boolean::New(env, node->get_bool());
+        default:
+            return env.Null();
+    }
 }
 
 CollectionWrapper::CollectionWrapper(const Napi::CallbackInfo &info)
     : Napi::ObjectWrap<CollectionWrapper>(info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
     if (info.Length() != 1 || !info[0].IsExternal())
-    {
-        Napi::TypeError::New(env, "External expected").ThrowAsJavaScriptException();
-    }
-
-    this->collection = info[0].As<Napi::External<Spino::Collection>>().Data();
+        throw Napi::TypeError::New(info.Env(), "Use getCollection() to obtain a collection");
+    handle = *info[0].As<Napi::External<CollectionHandle>>().Data();
 }
 
-CollectionWrapper::~CollectionWrapper()
+Spino::Collection &CollectionWrapper::get(Napi::Env env) const
 {
+    if (handle.revision.expired())
+        throw Napi::Error::New(env, "Collection is no longer available");
+    return *handle.collection;
 }
 
 Napi::Value CollectionWrapper::getName(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    return Napi::String::New(env, this->collection->get_name());
+    arity(info, 0);
+    return Napi::String::New(info.Env(), get(info.Env()).get_name());
 }
 
 Napi::Value CollectionWrapper::createIndex(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String data = info[0].As<Napi::String>();
-    this->collection->create_index(data.Utf8Value());
-
-    return env.Null();
+    get(info.Env()).create_index(argument(info));
+    return info.Env().Null();
 }
 
 Napi::Value CollectionWrapper::dropIndex(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String data = info[0].As<Napi::String>();
-    this->collection->drop_index(data.Utf8Value());
-
-    return env.Null();
+    get(info.Env()).drop_index(argument(info));
+    return info.Env().Null();
 }
 
 Napi::Value CollectionWrapper::findOne(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    std::string result;
-    Napi::String data = info[0].As<Napi::String>();
-    try {
-        //result = this->collection->find_one(data.Utf8Value().c_str());
-        return dom_node_to_napi_value(env, this->collection->find_one_dom(data.Utf8Value().c_str()));
-    }
-    catch(std::exception& err) {
-        throw Napi::Error::New(env, err.what());
-    }
-
-    return Napi::String::New(env, result);
+    auto *row = get(info.Env()).find_one_dom(argument(info));
+    if (!row)
+        return Napi::String::New(info.Env(), "");
+    return toJS(info.Env(), row);
 }
 
 Napi::Value CollectionWrapper::find(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String query = info[0].As<Napi::String>();
-    try {
-        shared_ptr<Spino::Cursor> cursor = this->collection->find(query.Utf8Value());
-        // wrap the cursor
-        Napi::Object obj = CursorWrapper::constructor->New({Napi::External<shared_ptr<Spino::Cursor>>::New(env, &cursor)});
-        return obj;
-    }
-    catch(std::exception& err) {
-        throw Napi::Error::New(env, err.what());
-    }
-    return env.Null();
+    auto env = info.Env();
+    auto cursor = get(env).find(argument(info));
+    CursorHandle result{handle, cursor, *handle.revision.lock()};
+    return env.GetInstanceData<Constructors>()->cursor.New({
+        Napi::External<CursorHandle>::New(env, &result)});
 }
 
 Napi::Value CollectionWrapper::append(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 1 || (!info[0].IsString() && !info[0].IsObject()))
-    {
-        Napi::TypeError::New(env, "String or Object expected").ThrowAsJavaScriptException();
-    }
-
-    // if the argument is an object, stringify it
-    if (info[0].IsObject())
-    {
-        /*
-        Napi::Object json_obj = info[0].As<Napi::Object>();
-        Napi::Object json = env.Global().Get("JSON").As<Napi::Object>();
-        Napi::Function stringify = json.Get("stringify").As<Napi::Function>();
-        Napi::String str = stringify.Call(json, {json_obj}).As<Napi::String>();
-        this->collection->append(str.Utf8Value());
-        */
-        Spino::DomNode* node = napi_value_to_dom_node(info[0]);
-        this->collection->append(node);
-    }
-    else
-    {
-        Napi::String data = info[0].As<Napi::String>();
-        try {
-            this->collection->append(data.Utf8Value());
-        }
-        catch(std::exception& err) {
-            throw Napi::Error::New(env, err.what());
-        }
-    }
-
-    return env.Null();
+    arity(info, 1);
+    auto node = document(info[0]);
+    get(info.Env()).append(node.get());
+    node.release();
+    return info.Env().Null();
 }
 
+Napi::Value CollectionWrapper::appendMany(const Napi::CallbackInfo &info)
+{
+    arity(info, 1);
+    auto env = info.Env();
+    if (!info[0].IsArray())
+        throw Napi::TypeError::New(env, "Expected an array of documents");
+
+    // Finish conversion before changing the collection. Getters can throw or
+    // even drop this collection, so only borrow it after reading all JS values.
+    auto array = info[0].As<Napi::Array>();
+    std::vector<Spino::OwnedNode> docs;
+    docs.reserve(array.Length());
+    forEachElement(array, [&](Napi::Value value) { docs.push_back(document(value)); });
+
+    auto &collection = get(env);
+    for (auto &doc : docs)
+        collection.append(doc.release());
+    return Napi::Number::New(env, docs.size());
+}
 
 Napi::Value CollectionWrapper::upsert(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String query = info[0].As<Napi::String>();
-
-    if(info[1].IsString()) {
-        Napi::String data = info[1].As<Napi::String>();
-        try {
-            this->collection->upsert(query.Utf8Value(), data.Utf8Value());
-        }
-        catch(std::exception& err) {
-            throw Napi::Error::New(env, err.what());
-        }
-    }
-    else if(info[1].IsObject()) {
-        Spino::DomNode* node = napi_value_to_dom_node(info[1]);
-        try {
-            this->collection->upsert(query.Utf8Value(), node);
-        }
-        catch(std::exception& err) {
-            throw Napi::Error::New(env, err.what());
-        }
-    }
-    else {
-        Napi::TypeError::New(env, "String or Object expected").ThrowAsJavaScriptException();
-    }
-
-    return env.Null();
+    auto query = argument(info, 2);
+    auto node = document(info[1]);
+    get(info.Env()).upsert(query, node.get());
+    node.release();
+    return info.Env().Null();
 }
 
 Napi::Value CollectionWrapper::update(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsString())
-    {
-        Napi::TypeError::New(env, "String expected").ThrowAsJavaScriptException();
-    }
-
-    Napi::String query = info[0].As<Napi::String>();
-    Napi::String data = info[1].As<Napi::String>();
-    try {
-        this->collection->update(query.Utf8Value(), data.Utf8Value());
-    }
-    catch(std::exception& err) {
-        throw Napi::Error::New(env, err.what());
-    }
-
-    return env.Null();
+    auto query = argument(info, 2);
+    auto node = document(info[1]);
+    get(info.Env()).update(query, node.get());
+    return info.Env().Null();
 }
 
 Napi::Value CollectionWrapper::drop(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-    Napi::String query;
-    size_t limit = SIZE_MAX;
-
-    // check that parameter 1 is a string and that optional parameter 2 is a number
-    if((info.Length() == 1) && info[0].IsString())
-    {
-        query = info[0].As<Napi::String>();
-    }
-    else if((info.Length() == 2) && (info[0].IsString()) && (info[1].IsNumber())) {
-        query = info[0].As<Napi::String>();
-        limit = info[1].As<Napi::Number>().Int64Value();
-    }
-    else {
-        throw Napi::Error::New(env, "Invalid parameters, expected string and optional length as a number.");
-    }
-
-    try {
-        this->collection->drop(query.Utf8Value(), limit);
-    }
-    catch(std::exception& err) {
-        throw Napi::Error::New(env, err.what());
-    }
-
-    return env.Null();
+    bool limited = info.Length() == 2;
+    auto query = argument(info, limited ? 2 : 1);
+    auto count = get(info.Env()).drop(query, limited ? limit(info[1]) : SIZE_MAX);
+    return jsInteger(info.Env(), count);
 }
 
 Napi::Value CollectionWrapper::size(const Napi::CallbackInfo &info)
 {
-    Napi::Env env = info.Env();
-    Napi::HandleScope scope(env);
-
-    int result = this->collection->size();
-
-    return Napi::Number::New(env, result);
+    arity(info, 0);
+    return jsInteger(info.Env(), get(info.Env()).size());
 }

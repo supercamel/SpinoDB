@@ -14,22 +14,22 @@ DocViews are created by cursors with the spino_cursor_next_view() function, and 
 ```
     SpinoDocView* view = spino_cursor_next_view(cursor);
     // OR
-    SpinoDocView* view = spino_collection_find_one_view(col);
+    SpinoDocView* view = spino_collection_find_one_view(col, "{}");
 ```
 
-The view represents a JSON value. It could be a numeric value, an object, an array, string, etc, however spino_cursor_next_view() is gauranteed to return an object because documents are objects. 
+Both functions return a document view when a row is available and `NULL` otherwise. A view borrows the underlying document. Keep the owner alive while reading the view.
 
 Members of the object can be read directly using these functions
 
 ```
-    int spino_docview_get_int_member(SpinoDocView* docview, const gchar* name);
-    guint spino_docview_get_uint_member(SpinoDocView* docview, const gchar* name);
+    gint64 spino_docview_get_int_member(SpinoDocView* docview, const gchar* name);
+    guint64 spino_docview_get_uint_member(SpinoDocView* docview, const gchar* name);
     gboolean spino_docview_get_bool_member(SpinoDocView* docview, const gchar* name);
     double spino_docview_get_double_member(SpinoDocView* docview, const gchar* name);
-    const gchar* spino_docview_get_string_member(SpinoDocView* docview, const gchar* name);
+    gchar* spino_docview_get_string_member(SpinoDocView* docview, const gchar* name);
 ```
 
-Sub-object and array members must projected into a DocView of their own using spino_docview_get_member()
+Free returned string copies with `g_free()`. To read nested objects or arrays, get a member view with `spino_docview_get_member()`.
 ```
 SpinoDocView* spino_docview_get_member(SpinoDocView* self, const gchar* name);
 ```
@@ -40,10 +40,13 @@ Objects can be traversed using MemberIterators. This example prints every field 
 
 ```
     SpinoMemberIterator* iter = spino_docview_member_begin(docview);
-    while(spino_member_iterator_is_not(iter, spino_docview_member_end(docview)) == False) {
-        printf("%s\n", spino_member_iterator_get_name(iter));
+    while (spino_member_iterator_has_next(iter)) {
+        gchar* name = spino_member_iterator_get_name(iter);
+        printf("%s\n", name);
+        g_free(name);
         spino_member_iterator_next(iter);
     }
+    g_object_unref(iter);
 ```
 
 The value of an iter can be obtained by getting a DocView of the iter contents.
@@ -52,8 +55,9 @@ The value of an iter can be obtained by getting a DocView of the iter contents.
     SpinoDocView* memberview = spino_member_iterator_get_view(iter);
 
     if(spino_docview_get_value_type(memberview) == SPINO_VALUETYPE_INT) {
-        int value = spino_docview_get_int(memberview);
+        gint64 value = spino_docview_get_int(memberview);
     }
+    g_object_unref(memberview);
 ```
 
 
@@ -64,12 +68,14 @@ Arrays are traversed using ValueIterators. ValueIterators have the same API as M
 ```
     if(spino_docview_get_value_type(docview) == SPINO_VALUETYPE_ARRAY) {
         SpinoValueIterator* iter = spino_docview_begin(docview);
-        while(spino_value_iterator_is_not(iter, spino_docview_end(docview)) == False) {
+        while (spino_value_iterator_has_next(iter)) {
             SpinoDocView* memberview = spino_value_iterator_get_view(iter);
             // extract value of memberview here
 
+            g_object_unref(memberview);
             spino_value_iterator_next(iter);
         }
+        g_object_unref(iter);
     }
 ```
 
@@ -106,7 +112,7 @@ Arrays can be created and added to the document
     SpinoDocNode* element = spino_docnode_new();
 
     // set_string sets the node type to be type string with value "Hello"
-    spino_docnode_set_string(arr, element, "Hello"); 
+    spino_docnode_set_string(element, "Hello");
     spino_docnode_append(arr, element);
 
     spino_docnode_set_int(element, 100);
@@ -124,6 +130,9 @@ Arrays can be created and added to the document
 ```
 
 ## Move Semantics
+
+A successful `append_node()` or `upsert_node()` moves the document into the collection.
+`update_node()` copies the patch fields and leaves the supplied node available for reuse, even when no rows match.
 
 When a DocNode is moved, the DOM elements are transferred to the new DocNode container and the previous DocNode becomes type NULL. For example
 
@@ -149,7 +158,10 @@ Note that every DocNode must be unreffed when it is no longer needed, even if it
 DocNodes are used to create new documents, to view them create a DocView that can traverse and stringify the DOM. 
 
 ```
-    DocView* view = spino_docnode_get_view(doc);
-    printf("%s\n", spino_docview_stringify(view));
+    SpinoDocView* view = spino_docnode_get_view(doc);
+    gchar* text = spino_docview_stringify(view);
+    printf("%s\n", text);
+    g_free(text);
+    g_object_unref(view);
 ```
 

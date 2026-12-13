@@ -46,7 +46,8 @@ with open("sample.json", "w") as outfile:
 
 startTime = time.time()
 for i in range(10000):
-    doc = Spino.DocNode.new_from_json_file("sample.json")
+    doc = Spino.DocNode.new()
+    doc.from_json_file("sample.json")
 endTime = time.time()
 print("Time to parse 10000 JSON files: " + str(endTime - startTime) + " seconds")
 

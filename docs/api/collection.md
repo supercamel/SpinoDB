@@ -3,6 +3,16 @@
 A collection is a group of documents. Collections are returned by the Database.getCollection() function. 
 
 
+In Node.js, `append`, `update` and `upsert` accept a JSON object string or a
+JavaScript object. The addon copies own enumerable string fields, nested objects
+and arrays. Undefined object fields are omitted. Array holes and undefined
+elements become `null`. Circular values throw. An explicit `_id` must be an
+unsigned 64-bit integer.
+
+Use `BigInt` for integers outside the safe JavaScript `Number` range.
+Such values come back as `BigInt`. Use plain decimal digits in query strings,
+for example `collection.findOne('{_id:9007199254740993}')`.
+
 ## getName
 
 getName returns the name of the collection. 
@@ -64,6 +74,25 @@ append will add a document to the collection. The document must be a valid JSON 
 
 No return value
 
+## appendMany (Node.js)
+
+Appends an array of JavaScript objects, JSON object strings, or a mix of both
+in input order. Returns the number of documents inserted. An empty array
+returns zero.
+
+```js
+const count = orders.appendMany([
+    { order: 9007199254740993n, items: ['tea'] },
+    '{"order":42,"items":["rice"]}'
+])
+```
+
+The addon converts and validates the whole batch before insertion. If a document
+fails conversion, the method throws and inserts none of the batch. Each row
+uses the same ID generation, indexes and journal as `append()`. The call is
+synchronous and temporarily holds all converted documents in memory. Split
+large inputs into smaller batches to limit memory use and event-loop delays.
+
 ## update
 
 update will merge a document into existing documents that match the query. update can only add or modify existing fields. It does not delete fields. 
@@ -81,14 +110,14 @@ No return value.
 
 ## upsert
 
-The upsert function is basically shorthand for drop + insert. It will remove any document that matches the query and then append a new document to the collection.
+Upsert replaces the first matching document by removing it and appending the replacement. If no document matches, it appends the new document.
 
-    upsert(<query>, <document>);
+    upsert(<query>, <document>)
 
 **Parameters**
 
 1. A query string
-2. A JSON document to merge
+2. The replacement document
 
 **Returns**
 
@@ -106,7 +135,7 @@ findOne will return the first document that matches the query string, or an empt
 
 **Returns**
 
-A matching JSON document, or an empty string if no matching document is found.
+Node.js returns a JavaScript object on a match and an empty string on a miss.
 
 ## find
 

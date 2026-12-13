@@ -45,6 +45,9 @@ namespace Spino
         void update(const std::string& query, DomNode* node);
         bool update(const std::string& query, const std::string& json);
 
+        static bool is_document(const DomNode *node);
+        // Bindings can detect deletion and iterator invalidation without retaining rows.
+        std::weak_ptr<const uint64_t> revision() const { return version; }
         void append(DomNode *node);
         bool append(const std::string& json);
 
@@ -57,17 +60,24 @@ namespace Spino
         void to_not_bson(std::ostream& out);
 
     private:
+        friend class Database;
+        bool replay_drop(const std::string &query, const DomView &ids, uint64_t count);
         void merge_docs(DomNode* node, const DomView* view);
-        void drop_one_by_iter(NodeListIterator id);
-        void insert_index_entries(NodeListIterator iter);
-        void remove_index_entries(NodeListIterator iter);
-        void append_update_journal(const std::string& query, DomNode* node);
+        void drop_one_by_iter(NodeListIterator row, const Index *source = nullptr, IndexIterator position = {});
+        void insert_index_entry(Index &index, NodeListIterator row);
+        void remove_index_entry(Index &index, NodeListIterator row);
+        void journal_document(const DomNode *node, const std::string *query = nullptr);
         rapidjson::StringBuffer sb;
         rapidjson::Writer<rapidjson::StringBuffer> writer;
 
         std::string name;
+#ifdef __cpp_lib_memory_resource
+        ContainerType nodes{row_pool()};
+#else
         ContainerType nodes;
+#endif
         [[maybe_unused]] std::vector<Index> indices;
+        std::shared_ptr<uint64_t> version = std::make_shared<uint64_t>(0);
         uint64_t id;
         QueryExecutor executor;
         JournalWriter &jw;

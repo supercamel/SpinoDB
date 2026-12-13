@@ -20,6 +20,7 @@
 
 #include "query_parser.h"
 
+#include <charconv>
 #include <sstream>
 #include <set>
 #include "collection.h"
@@ -37,10 +38,12 @@ QueryParser::QueryParser(const std::vector<Index> &indicies, const std::string& 
 
 Token QueryParser::peek()
 {
-    uint32_t tcursor = cursor;
-    Token ret = lex();
-    cursor = tcursor;
-    return ret;
+    if (!has_lookahead)
+    {
+        lookahead = lex();
+        has_lookahead = true;
+    }
+    return lookahead;
 }
 
 /**
@@ -50,6 +53,11 @@ Token QueryParser::peek()
  */
 inline Token QueryParser::lex()
 {
+    if (has_lookahead)
+    {
+        has_lookahead = false;
+        return lookahead;
+    }
     // while there are characters left to consume
     while (cursor != query_string.length())
     {
@@ -261,9 +269,30 @@ Token QueryParser::read_string_literal()
     throw parse_error("Unexpected end of query");
 }
 
-// read_numeric_literal
-// returns a number in string format
-// e.g. "12.5"
+// Preserve large integer literals for both index bounds and predicate evaluation.
+// Synthetic instruction counts and fractional literals remain doubles.
+void Token::set_number(DomNode &out) const
+{
+    if (raw && std::abs(value) >= 0x1p53)
+    {
+        const auto *end = raw + len;
+        bool negative = *raw == '-';
+        uint64_t magnitude;
+        auto result = std::from_chars(raw + negative, end, magnitude);
+        if (result.ptr == end)
+        {
+            if (result.ec != std::errc() || (negative && magnitude > (uint64_t{1} << 63)))
+                throw parse_error("Integer literal out of range");
+            if (negative)
+                out.set_int(-static_cast<int64_t>(magnitude - 1) - 1);
+            else
+                out.set_uint(magnitude);
+            return;
+        }
+    }
+    out.set_double(value);
+}
+
 double QueryParser::read_numeric_literal()
 {
     int len = 0;
@@ -278,529 +307,203 @@ double QueryParser::read_numeric_literal()
     return result;
 }
 
-DomNode* QueryParser::token_literal_to_node(Token t)
+Token QueryParser::expect(TOKEN type, const char* message)
 {
-    switch (t.token)
+    auto token = lex();
+    if (token.token != type)
+        throw parse_error(message);
+    return token;
+}
+
+// Select candidates only. The executor still needs every predicate, including
+// indexed comparisons, to evaluate the enclosing logical expression.
+void QueryParser::select_index(const Token& field, size_t operand)
+{
+    auto op = instructions.back().token;
+    if (op != TOK_EQUAL && op != TOK_GREATER_THAN && op != TOK_LESS_THAN && op != TOK_RANGE)
+        return;
+
+    std::string name(field.raw, field.len);
+    if (field.string_needs_unescape)
+        name = unescape(name);
+    for (const auto& idx : indicies)
     {
-    case TOK_BOOL_LITERAL:
-    {
-        DomNode* node = dom_node_allocator.make();
-        if (t.raw[0] == 't')
+        if (idx.field_name != name)
+            continue;
+
+        const auto& literal = instructions[operand];
+        DomNode value;
+        if (literal.token == TOK_STRING_LITERAL)
         {
-            node->set_bool(true);
+            std::string text(literal.raw, literal.len);
+            if (literal.string_needs_unescape)
+                text = unescape(text);
+            value.set_string(text.c_str(), text.size(), true);
         }
+        else if (literal.token == TOK_BOOL_LITERAL)
+            value.set_bool(literal.raw[0] == 't');
+        else
+            literal.set_number(value);
+
+        if (op == TOK_EQUAL)
+            range = idx.index.equal_range(value);
+        else if (op == TOK_GREATER_THAN)
+            range = {idx.index.upper_bound(value), idx.index.end()};
+        else if (op == TOK_LESS_THAN)
+            range = {idx.index.begin(), idx.index.lower_bound(value)};
         else
         {
-            node->set_bool(false);
+            DomNode upper;
+            instructions[operand + 1].set_number(upper);
+            range.first = idx.index.lower_bound(value);
+            range.second = upper < value ? range.first : idx.index.upper_bound(upper);
         }
-        return node;
-    }
-    break;
-    case TOK_STRING_LITERAL:
-    {
-        DomNode* node = dom_node_allocator.make();
-        if(t.string_needs_unescape) {
-            std::string str = unescape(std::string(t.raw, t.len));
-            node->set_string(str.c_str(), str.length(), true);
-            return node;
-        }
-        else {
-            node->set_string(t.raw, t.len, true);
-            return node;
-        }
-    }
-    break;
-    case TOK_NUMERIC_LITERAL:
-    {
-        DomNode* node = dom_node_allocator.make();
-        node->set_double(t.value);
-        return node;
-    }
-    break;
-    default:
-    {
-        return nullptr;
-    }
+        selected = &idx;
+        return;
     }
 }
 
 std::vector<Token>* QueryParser::parse_query(IndexIteratorRange &_range)
 {
+    cursor = 0;
+    has_lookahead = false;
     instructions.clear();
-
-    index_resolved = false;
-    parse_expression();
-    if (index_resolved)
-    {
+    selected = nullptr;
+    parse_expression(true);
+    expect(TOK_EOF, "Unexpected text after query");
+    // A top-level empty query needs no per-document evaluation.
+    if (instructions.size() == 1 && instructions.front().token == TOK_BOOL_LITERAL)
+        instructions.clear();
+    if (selected)
         _range = range;
-    }
     else
-    {
-        _range.first = indicies[0].index.begin();
-        _range.second = indicies[0].index.end();
-    }
+        _range = {indicies[0].index.begin(), indicies[0].index.end()};
     return &instructions;
 }
 
-/* an expression can have the form
- * { <field_name> OR <string_litera>: <operator_expression> }
- * { $and/$or: { [ <expression1>, <expression2>,...<expressionN> ] }
- * { $not: { <expression> }}
- */
-void QueryParser::parse_expression()
+void QueryParser::parse_expression(bool allow_index)
 {
-    if (lex().token == TOK_LH_BRACE)
+    expect(TOK_LH_BRACE, "Missing opening brace");
+    auto tok = lex();
+    if (tok.token == TOK_RH_BRACE)
     {
-        auto tok = lex();
-        if(tok.token == TOK_RH_BRACE) {
-            return;
-        }
-        // if the token is a field, parse rhs
-        else if ((tok.token == TOK_FIELD_NAME) || (tok.token == TOK_STRING_LITERAL))
+        instructions.emplace_back(TOK_BOOL_LITERAL, "true", 4);
+        return;
+    }
+    expect(TOK_COLON, "Expected a colon after field or logical operator");
+    if (tok.token == TOK_FIELD_NAME || tok.token == TOK_STRING_LITERAL)
+    {
+        tok.token = TOK_FIELD_NAME;
+        instructions.push_back(tok);
+        size_t operand = instructions.size();
+        parse_operator_expression();
+        if (allow_index && !selected)
+            select_index(tok, operand);
+    }
+    else if (tok.token == TOK_AND || tok.token == TOK_OR)
+    {
+        expect(TOK_LH_BRACKET, "Expected list after logical operator");
+        // Each logical branch either determines the result and skips to
+        // the end of this group, or discards its result and continues.
+        std::vector<size_t> branches;
+        for (;;)
         {
-            Token field_name = tok;
-            field_name.token = TOK_FIELD_NAME;
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected a colon after identifier");
-            }
-
-            tok = peek();
-            if ((tok.token == TOK_STRING_LITERAL) || (tok.token == TOK_NUMERIC_LITERAL))
-            {
-                parse_literal();
-                if (index_resolved == false)
-                {
-                    for (auto &idx : indicies)
-                    {
-                        std::string s(field_name.raw, field_name.len);
-                        if (s == idx.field_name)
-                        {
-                            Token t = instructions.back();
-                            DomNode* top = token_literal_to_node(t);
-                            range = idx.index.equal_range(*top);
-                            dom_node_allocator.delete_object(top);
-                            index_resolved = true;
-                            break;
-                        }
-                    }
-                }
-                instructions.push_back(field_name);
-                instructions.push_back(Token(TOK_EQUAL));
-
-                if (lex().token != TOK_RH_BRACE)
-                {
-                    throw parse_error("Missing closing brace after basic field comparison");
-                }
-            }
-            else
-            {
-                instructions.push_back(field_name);
-                parse_operator_expression();
-                tok = lex();
-                if (tok.token != TOK_RH_BRACE)
-                {
-                    throw parse_error("Missing closing brace 5");
-                }
-            }
+            parse_expression(allow_index && tok.token == TOK_AND);
+            const auto delimiter = lex();
+            if (delimiter.token == TOK_RH_BRACKET)
+                break;
+            if (delimiter.token != TOK_COMMA)
+                throw parse_error("Missing end of expression list");
+            branches.push_back(instructions.size());
+            instructions.push_back(tok);
         }
-        else if ((tok.token == TOK_AND) || (tok.token == TOK_OR))
-        {
-            Token op = tok;
-
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Missing colon after and/or");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_LH_BRACKET)
-            {
-                throw parse_error("Expected lh bracket");
-            }
-
-            size_t count = 0;
-
-            do
-            {
-                parse_expression();
-                count++;
-
-                tok = lex();
-                if ((tok.token != TOK_RH_BRACKET) && (tok.token != TOK_COMMA))
-                {
-                    throw parse_error("Unexpected token in list.");
-                }
-            } while (tok.token != TOK_RH_BRACKET);
-
-            Token growth(TOK_NUMERIC_LITERAL);
-            growth.value = count;
-            instructions.push_back(growth);
-
-            if (lex().token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace 4");
-            }
-
-            instructions.push_back(op);
-        }
-        else if (tok.token == TOK_NOT)
-        {
-            if (lex().token != TOK_COLON)
-            {
-                throw parse_error("Expected colon after $not");
-            }
-
-            // since index lookup requires the documents to with within min and max range, 
-            // if a sub-expression has an index field, then it will only search within this range
-            // a not queries should also, probably, return results outside that range
-            // so, we cannot use an index for a $not expression. not in the currently, anyway
-            bool ir = index_resolved;
-            index_resolved = true;
-
-            parse_expression();
-            index_resolved = ir;
-
-            if (lex().token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace 3");
-            }
-            instructions.push_back(Token(TOK_NOT));
-        }
-        else {
-            throw parse_error("Unexpected token");
-        }
+        for (auto branch : branches)
+            instructions[branch].jump = instructions.size();
+    }
+    else if (tok.token == TOK_NOT)
+    {
+        parse_expression(false);
+        instructions.push_back(tok);
     }
     else
-    {
-        throw parse_error("Missing opening brace");
-    }
+        throw parse_error("Unexpected token");
+    expect(TOK_RH_BRACE, "Missing closing brace");
 }
 
-/**
- * An operator expression can have the form
- * <literal> - this is the same as { $eq: <literal> }
- * { $eq/$ne/$gt/$lt: <literal> }
- * { $range: [<lower>, <upper>] }
- * { $in/$nin: <literal_list> }
- * { $exists: true/false }
- * { $type: number/string/bool/array/object }
- */
 void QueryParser::parse_operator_expression()
 {
-    auto tok = peek();
-    if (tok.token == TOK_LH_BRACE)
-    {
-        tok = lex();
-        tok = lex();
-        Token operation_tok = tok;
-        if ((tok.token == TOK_EQUAL) ||
-            (tok.token == TOK_NE) ||
-            (tok.token == TOK_STARTS_WITH))
-        {
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected :");
-            }
-
-            parse_literal();
-
-            instructions.push_back(operation_tok);
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace 2");
-            }
-        }
-        else if(tok.token == TOK_GREATER_THAN)
-        {
-            tok = lex();
-            if(tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected :");
-            }
-
-            parse_literal();
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace 2");
-            }
-            if(index_resolved == false)
-            {
-                Token field = instructions[instructions.size()-2];
-                std::string field_name(field.raw, field.len);
-                for(auto& idx : indicies)
-                {
-                    if(field_name == idx.field_name)
-                    {
-                        DomNode* min = token_literal_to_node(instructions.back());
-                        instructions.pop_back(); // pop the literal value
-                        instructions.pop_back(); // pop the field name
-                        range.first = idx.index.upper_bound(*min);
-                        range.second = idx.index.end();
-                        dom_node_allocator.delete_object(min);
-                        index_resolved = true;
-                        return;
-                    }
-                }
-            }
-            instructions.push_back(operation_tok);
-        }
-        else if(tok.token == TOK_LESS_THAN)
-        {
-            tok = lex();
-            if(tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected :");
-            }
-
-            parse_literal();
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace 2");
-            }
-            if(index_resolved == false)
-            {
-                Token field = instructions[instructions.size()-2];
-                std::string field_name(field.raw, field.len);
-                for(auto& idx : indicies)
-                {
-                    if(field_name == idx.field_name)
-                    {
-                        DomNode* max = token_literal_to_node(instructions.back());
-                        instructions.pop_back(); // pop the literal value
-                        instructions.pop_back(); // pop the field name
-                        range.first = idx.index.begin();
-                        range.second = idx.index.lower_bound(*max);
-                        dom_node_allocator.delete_object(max);
-                        index_resolved = true;
-                        return;
-                    }
-                }
-            }
-            instructions.push_back(operation_tok);
-        }
-        else if (tok.token == TOK_RANGE)
-        {
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected : after $range");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_LH_BRACKET)
-            {
-                throw parse_error("Expected LH bracket after $range:");
-            }
-
-            tok = peek();
-            if (tok.token != TOK_NUMERIC_LITERAL)
-            {
-                throw parse_error("Expected numeric literal as lower bound of $range expression");
-            }
-
-            parse_literal();
-
-            tok = lex();
-            if (tok.token != TOK_COMMA)
-            {
-                throw parse_error("Expected comma after lower bound");
-            }
-
-            tok = peek();
-            if (tok.token != TOK_NUMERIC_LITERAL)
-            {
-                throw parse_error("Expected numeric literal as upper bound of $range expression");
-            }
-
-            parse_literal();
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACKET)
-            {
-                throw parse_error("Expected rh bracket to close $range list");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace");
-            }
-
-            if (index_resolved == false)
-            {
-                Token field = instructions[instructions.size()-3];
-                std::string field_name(field.raw, field.len);
-                for(auto& idx : indicies)
-                {
-                    if(field_name == idx.field_name)
-                    {
-                        DomNode* max = token_literal_to_node(instructions.back());
-                        instructions.pop_back();
-                        DomNode* min = token_literal_to_node(instructions.back());
-                        instructions.pop_back();
-
-                        range.first = idx.index.lower_bound(*min);
-                        range.second = idx.index.upper_bound(*max);
-
-                        dom_node_allocator.delete_object(min);
-                        dom_node_allocator.delete_object(max);
-
-                        instructions.pop_back(); //pop the field name
-                        index_resolved = true;
-                        return;
-                    }
-                }
-            }
-            instructions.push_back(Token(TOK_RANGE));
-        }
-        else if (tok.token == TOK_REGEX)
-        {
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected : after $regex");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_STRING_LITERAL)
-            {
-                throw parse_error("Expected string as regex parameter");
-            }
-
-            try
-            {
-                std::string raw(tok.raw, tok.len);
-                if (raw.rfind("(?i)", 0) == 0)
-                {
-                    tok.regex = make_shared<std::regex>(raw.substr(4, std::string::npos), std::regex_constants::icase);
-                }
-                else
-                {
-                    tok.regex = make_shared<std::regex>(raw);
-                }
-            }
-            catch (std::regex_error &err)
-            {
-                std::string errmsg = "Invalid regex: ";
-                errmsg += err.what();
-                throw parse_error(errmsg);
-            }
-            tok.token = TOK_REGEX;
-            instructions.push_back(tok);
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace 2");
-            }
-
-            instructions.push_back(Token(TOK_REGEX));
-        }
-        else if ((tok.token == TOK_IN) || (tok.token == TOK_NIN))
-        {
-            Token op = tok;
-
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected colon after $in");
-            }
-
-            size_t start = instructions.size();
-            parse_literal_list();
-            size_t n = instructions.size() - start;
-
-            Token list_length(TOK_NUMERIC_LITERAL);
-            list_length.value = n;
-            instructions.push_back(list_length);
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace");
-            }
-            instructions.push_back(op);
-        }
-        else if (tok.token == TOK_EXISTS)
-        {
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected colon after $exists");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_BOOL_LITERAL)
-            {
-                throw parse_error("Expected true/false literal after $exists");
-            }
-
-            instructions.push_back(tok);
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace");
-            }
-            instructions.push_back(Token(TOK_EXISTS));
-        }
-        else if (tok.token == TOK_TYPE)
-        {
-            tok = lex();
-            if (tok.token != TOK_COLON)
-            {
-                throw parse_error("Expected colon after $type");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_FIELD_NAME)
-            {
-                throw parse_error("Expected type name after $type");
-            }
-
-            std::set<std::string> type_names = {
-                "number",
-                "string",
-                "bool",
-                "array",
-                "object"};
-
-            if (type_names.find(std::string(tok.raw, tok.len)) != type_names.end())
-            {
-                tok.token = TOK_STRING_LITERAL;
-                instructions.push_back(tok);
-            }
-            else
-            {
-                throw parse_error("Invalid type name");
-            }
-
-            tok = lex();
-            if (tok.token != TOK_RH_BRACE)
-            {
-                throw parse_error("Missing closing brace");
-            }
-            instructions.push_back(Token(TOK_TYPE));
-        }
-        else
-        {
-            throw parse_error("Expected a $ operator");
-        }
-    }
-    else
+    if (peek().token != TOK_LH_BRACE)
     {
         parse_literal();
-        instructions.push_back(Token(TOK_EQUAL));
+        instructions.emplace_back(TOK_EQUAL);
+        return;
     }
+    lex();
+    auto op = lex();
+    expect(TOK_COLON, "Expected colon after operator");
+    switch (op.token)
+    {
+    case TOK_EQUAL:
+    case TOK_NE:
+    case TOK_GREATER_THAN:
+    case TOK_LESS_THAN:
+        parse_literal();
+        break;
+    case TOK_STARTS_WITH:
+        instructions.push_back(expect(TOK_STRING_LITERAL, "Expected prefix string"));
+        break;
+    case TOK_RANGE:
+        expect(TOK_LH_BRACKET, "Expected range");
+        instructions.push_back(expect(TOK_NUMERIC_LITERAL, "Expected numeric lower bound"));
+        expect(TOK_COMMA, "Expected comma after lower bound");
+        instructions.push_back(expect(TOK_NUMERIC_LITERAL, "Expected numeric upper bound"));
+        expect(TOK_RH_BRACKET, "Missing end of range");
+        break;
+    case TOK_REGEX:
+    {
+        auto pattern = expect(TOK_STRING_LITERAL, "Expected string as regex parameter");
+        std::string raw(pattern.raw, pattern.len);
+        try
+        {
+            if (raw.rfind("(?i)", 0) == 0)
+                op.regex = make_shared<std::regex>(raw.substr(4), std::regex_constants::icase);
+            else
+                op.regex = make_shared<std::regex>(raw);
+        }
+        catch (const std::regex_error &err)
+        {
+            throw parse_error(std::string("Invalid regex: ") + err.what());
+        }
+        break;
+    }
+    case TOK_IN:
+    case TOK_NIN:
+    {
+        size_t start = instructions.size();
+        parse_literal_list();
+        Token count(TOK_NUMERIC_LITERAL);
+        count.value = instructions.size() - start;
+        instructions.push_back(count);
+        break;
+    }
+    case TOK_EXISTS:
+        instructions.push_back(expect(TOK_BOOL_LITERAL, "Expected true/false literal after $exists"));
+        break;
+    case TOK_TYPE:
+    {
+        auto type = expect(TOK_FIELD_NAME, "Expected type name after $type");
+        static const std::set<std::string> names = {"number","string","bool","array","object","null"};
+        if (!names.count(std::string(type.raw, type.len)))
+            throw parse_error("Invalid type name");
+        type.token = TOK_STRING_LITERAL;
+        instructions.push_back(type);
+        break;
+    }
+    default:
+        throw parse_error("Expected a $ operator");
+    }
+    expect(TOK_RH_BRACE, "Missing closing brace after operator");
+    instructions.push_back(op);
 }
 
 /**
@@ -827,11 +530,8 @@ void QueryParser::parse_literal()
  */
 void QueryParser::parse_literal_list()
 {
-    auto tok = lex();
-    if (tok.token != TOK_LH_BRACKET)
-    {
-        throw parse_error("Expected lh bracket");
-    }
+    expect(TOK_LH_BRACKET, "Expected lh bracket");
+    Token tok(TOK_COMMA);
 
     do
     {

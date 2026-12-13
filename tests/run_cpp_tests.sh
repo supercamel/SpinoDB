@@ -2,22 +2,17 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-build_dir="${repo_root}/build/tests"
-mkdir -p "${build_dir}"
-
+cd "${repo_root}"
 cxx="${CXX:-g++}"
+build_dir="$(mktemp -d "${TMPDIR:-/tmp}/spinodb-tests.XXXXXXXX")"
+trap 'rm -rf "${build_dir}"' EXIT
 out="${build_dir}/cppsrc_unit_tests"
+flags=(-std=c++17 -Icppsrc -Icppsrc/squirrel/include)
+if [[ "${1:-}" == --coverage ]]; then
+    flags+=(-O0 --coverage)
+fi
 
-"${cxx}" -std=c++17 -I"${repo_root}/cppsrc" -I"${repo_root}/cppsrc/squirrel/include" \
-    "${repo_root}/tests/cppsrc_unit_tests.cpp" \
-    "${repo_root}/cppsrc/query_executor.cpp" \
-    "${repo_root}/cppsrc/query_parse.cpp" \
-    "${repo_root}/cppsrc/collection.cpp" \
-    "${repo_root}/cppsrc/database.cpp" \
-    "${repo_root}/cppsrc/dom_node.cpp" \
-    "${repo_root}/cppsrc/dom_obj.cpp" \
-    "${repo_root}/cppsrc/dom_arr.cpp" \
-    "${repo_root}/cppsrc/spino_squirrel.cpp" \
+"${cxx}" "${flags[@]}" tests/*.cpp cppsrc/*.cpp \
     "${repo_root}/cppsrc/squirrel/squirrel/sqapi.cpp" \
     "${repo_root}/cppsrc/squirrel/squirrel/sqbaselib.cpp" \
     "${repo_root}/cppsrc/squirrel/squirrel/sqclass.cpp" \
@@ -41,3 +36,7 @@ out="${build_dir}/cppsrc_unit_tests"
     -o "${out}"
 
 "${out}"
+
+if [[ "${1:-}" == --coverage ]]; then
+    gcovr --root . --filter 'cppsrc/[^/]+\.(cpp|h)$' --merge-lines --exclude-noncode-lines --fail-under-line 100 "${build_dir}"
+fi

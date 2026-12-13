@@ -4,6 +4,27 @@
 G_BEGIN_DECLS
 
 
+GType spino_valuetype_get_type(void)
+{
+    static gsize type;
+    if (g_once_init_enter(&type)) {
+        static const GEnumValue values[] = {
+            {SPINO_VALUETYPE_INT, "SPINO_VALUETYPE_INT", "int"},
+            {SPINO_VALUETYPE_UINT, "SPINO_VALUETYPE_UINT", "uint"},
+            {SPINO_VALUETYPE_DOUBLE, "SPINO_VALUETYPE_DOUBLE", "double"},
+            {SPINO_VALUETYPE_BOOL, "SPINO_VALUETYPE_BOOL", "bool"},
+            {SPINO_VALUETYPE_STRING, "SPINO_VALUETYPE_STRING", "string"},
+            {SPINO_VALUETYPE_ARRAY, "SPINO_VALUETYPE_ARRAY", "array"},
+            {SPINO_VALUETYPE_OBJECT, "SPINO_VALUETYPE_OBJECT", "object"},
+            {SPINO_VALUETYPE_NULL, "SPINO_VALUETYPE_NULL", "null"},
+            {SPINO_VALUETYPE_UNDEFINED, "SPINO_VALUETYPE_UNDEFINED", "undefined"},
+            {0, nullptr, nullptr}
+        };
+        g_once_init_leave(&type, g_enum_register_static("SpinoVALUETYPE", values));
+    }
+    return type;
+}
+
 G_DEFINE_TYPE(SpinoMemberIterator, spino_member_iterator, G_TYPE_OBJECT)
 
 static void spino_member_iterator_finalize(GObject* object)
@@ -34,7 +55,7 @@ void spino_member_iterator_next(SpinoMemberIterator* iter)
     iter->iter++;
 }
 
-const gchar* spino_member_iterator_get_name(SpinoMemberIterator* iter)
+gchar* spino_member_iterator_get_name(SpinoMemberIterator* iter)
 {
     return g_strdup(iter->iter.get_key());
 }
@@ -183,7 +204,7 @@ gboolean spino_docview_get_bool(SpinoDocView* self)
     return self->priv->get_bool();
 }
 
-const gchar* spino_docview_get_string(SpinoDocView* self)
+gchar* spino_docview_get_string(SpinoDocView* self)
 {
     return g_strdup(self->priv->get_string());
 }
@@ -199,9 +220,9 @@ gboolean spino_docview_has_member(SpinoDocView* self, const gchar* name)
     return false;
 }
 
-SpinoVALUETYPE spino_docview_get_value_type(SpinoDocView* self)
+static SpinoVALUETYPE value_type(const Spino::DomView *value)
 {
-    switch(self->priv->get_type()) {
+    switch (value->get_type()) {
         case Spino::DOM_NODE_TYPE_INT:
             return SPINO_VALUETYPE_INT;
         case Spino::DOM_NODE_TYPE_UINT:
@@ -225,110 +246,67 @@ SpinoVALUETYPE spino_docview_get_value_type(SpinoDocView* self)
     }
 }
 
-SpinoVALUETYPE spino_docview_get_member_type(SpinoDocView* self, const gchar* name)
+SpinoVALUETYPE spino_docview_get_value_type(SpinoDocView* self)
 {
-    if(self->priv->get_type() == Spino::DOM_NODE_TYPE_OBJECT) {
-        if(self->priv->has_member(name)) {
-            auto member = self->priv->get_member(name);
-            switch(member.get_type()) {
-                case Spino::DOM_NODE_TYPE_INT:
-                    return SPINO_VALUETYPE_INT;
-                case Spino::DOM_NODE_TYPE_UINT:
-                    return SPINO_VALUETYPE_UINT;
-                case Spino::DOM_NODE_TYPE_DOUBLE:
-                    return SPINO_VALUETYPE_DOUBLE;
-                case Spino::DOM_NODE_TYPE_BOOL:
-                    return SPINO_VALUETYPE_BOOL;
-                case Spino::DOM_NODE_TYPE_LONG_STRING:
-                    return SPINO_VALUETYPE_STRING;
-                case Spino::DOM_NODE_TYPE_SHORT_STRING:
-                    return SPINO_VALUETYPE_STRING;
-                case Spino::DOM_NODE_TYPE_ARRAY:
-                    return SPINO_VALUETYPE_ARRAY;
-                case Spino::DOM_NODE_TYPE_OBJECT:
-                    return SPINO_VALUETYPE_OBJECT;
-                case Spino::DOM_NODE_TYPE_NULL:
-                    return SPINO_VALUETYPE_NULL;
-                default:
-                    return SPINO_VALUETYPE_UNDEFINED;
-            }
-        }
-    }
-    return SPINO_VALUETYPE_UNDEFINED;
+    return value_type(self->priv);
 }
 
-int spino_docview_get_int_member(SpinoDocView* self, const gchar* name)
+SpinoVALUETYPE spino_docview_get_member_type(SpinoDocView* self, const gchar* name)
 {
-    if(self->priv->get_type() == Spino::DOM_NODE_TYPE_OBJECT) {
-        if(self->priv->has_member(name)) {
-            auto member = self->priv->get_member(name);
-            if((member.get_type() == Spino::DOM_NODE_TYPE_INT) || 
-                (member.get_type() == Spino::DOM_NODE_TYPE_UINT)) {
-                return member.get_int();
-            }
-        }
-    }
+    const auto *member = self->priv->find_member(name);
+    return member ? value_type(member) : SPINO_VALUETYPE_UNDEFINED;
+}
+
+gint64 spino_docview_get_int_member(SpinoDocView* self, const gchar* name)
+{
+    const auto *value = self->priv->find_member(name);
+    if (value && value->get_type() == Spino::DOM_NODE_TYPE_INT)
+        return value->get_int();
+    if (value && value->get_type() == Spino::DOM_NODE_TYPE_UINT && value->get_uint() <= G_MAXINT64)
+        return static_cast<gint64>(value->get_uint());
     return -1;
 }
 
-guint spino_docview_get_uint_member(SpinoDocView* self, const gchar* name)
+guint64 spino_docview_get_uint_member(SpinoDocView* self, const gchar* name)
 {
-    if(self->priv->get_type() == Spino::DOM_NODE_TYPE_OBJECT) {
-        if(self->priv->has_member(name)) {
-            auto member = self->priv->get_member(name);
-            if((member.get_type() == Spino::DOM_NODE_TYPE_UINT) || 
-                (member.get_type() == Spino::DOM_NODE_TYPE_INT)) {
-                return member.get_uint();
-            }
-        }
-    }
+    const auto *value = self->priv->find_member(name);
+    if (value && value->get_type() == Spino::DOM_NODE_TYPE_UINT)
+        return value->get_uint();
+    if (value && value->get_type() == Spino::DOM_NODE_TYPE_INT && value->get_int() >= 0)
+        return static_cast<guint64>(value->get_int());
     return 0;
 }
 
 gboolean spino_docview_get_bool_member(SpinoDocView* self, const gchar* name)
 {
-    if(self->priv->get_type() == Spino::DOM_NODE_TYPE_OBJECT) {
-        if(self->priv->has_member(name)) {
-            auto member = self->priv->get_member(name);
-            if(member.get_type() == Spino::DOM_NODE_TYPE_BOOL) {
-                return member.get_bool();
-            }
-        }
-    }
-    return false;
+    const auto *value = self->priv->find_member(name);
+    return value && value->get_type() == Spino::DOM_NODE_TYPE_BOOL && value->get_bool();
 }
 
 double spino_docview_get_double_member(SpinoDocView* self, const gchar* name)
 {
-    if(self->priv->get_type() == Spino::DOM_NODE_TYPE_OBJECT) {
-        if(self->priv->has_member(name)) {
-            auto member = self->priv->get_member(name);
-            if(member.get_type() == Spino::DOM_NODE_TYPE_DOUBLE) {
-                return member.get_double();
-            }
-        }
-    }
-    return 0.0;
+    const auto *value = self->priv->find_member(name);
+    return value && value->get_type() == Spino::DOM_NODE_TYPE_DOUBLE ? value->get_double() : 0.0;
 }
 
-const gchar* spino_docview_get_string_member(SpinoDocView* self, const gchar* name)
+gchar* spino_docview_get_string_member(SpinoDocView* self, const gchar* name)
 {
-    if(self->priv->get_type() == Spino::DOM_NODE_TYPE_OBJECT) {
-        if(self->priv->has_member(name)) {
-            auto member = self->priv->get_member(name);
-            if(member.is_string()) {
-                return g_strdup(member.get_string());
-            }
-        }
-    }
-    return NULL;
+    const auto *value = self->priv->find_member(name);
+    return value && value->is_string() ? g_strdup(value->get_string()) : nullptr;
+}
+
+static SpinoDocView *make_view(const Spino::DomView *value)
+{
+    if (!value)
+        return nullptr;
+    auto *view = (SpinoDocView*)g_object_new(SPINO_TYPE_DOCVIEW, NULL);
+    view->priv = value;
+    return view;
 }
 
 SpinoDocView* spino_docview_get_member(SpinoDocView* self, const gchar* name)
 {
-    SpinoDocView* val = (SpinoDocView*)g_object_new(SPINO_TYPE_DOCVIEW, NULL);
-    val->priv = &self->priv->get_member(name);
-    return val;
+    return make_view(self->priv->find_member(name));
 }
 
 SpinoMemberIterator* spino_docview_member_begin(SpinoDocView* self)
@@ -345,11 +323,15 @@ SpinoMemberIterator* spino_docview_member_end(SpinoDocView* self)
     return ret;
 }
 
-SpinoDocView* spino_docview_get_element(SpinoDocView* self, guint index)
+SpinoDocView* spino_docview_get_element(SpinoDocView* self, gsize index)
 {
-    SpinoDocView* val = (SpinoDocView*)g_object_new(SPINO_TYPE_DOCVIEW, NULL);
-    val->priv = &self->priv->get_element(index);
-    return val;
+    if (self->priv->get_type() != Spino::DOM_NODE_TYPE_ARRAY)
+        return nullptr;
+    try {
+        return make_view(&self->priv->get_element(index));
+    } catch (const std::out_of_range &) {
+        return nullptr;
+    }
 }
 
 SpinoValueIterator* spino_docview_begin(SpinoDocView* self)

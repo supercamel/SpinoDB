@@ -1,4 +1,4 @@
-project('perf', 'vala')
+project('perf', 'c', 'vala')
 
 dependencies = [
   dependency('glib-2.0'),

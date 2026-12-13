@@ -14,22 +14,22 @@ G_DECLARE_FINAL_TYPE(SpinoCursor, spino_cursor, Spino, Cursor, GObject)
 /**
  * spino_cursor_next:
  * @self: the self
- * Returns: (transfer none):
+ * Returns: (transfer none) (nullable): JSON or %NULL when exhausted.
  */
 const gchar* spino_cursor_next(SpinoCursor* self);
 
 /**
  * spino_cursor_next_view:
  * @self: the self
- * Returns: (transfer full):  
+ * Returns: (transfer full) (nullable): The next view or %NULL when exhausted.
  */
 SpinoDocView* spino_cursor_next_view(SpinoCursor* self);
 
 gboolean spino_cursor_has_next(SpinoCursor* self);
 
-void spino_cursor_set_limit(SpinoCursor* self, guint limit);
+void spino_cursor_set_limit(SpinoCursor* self, gsize limit);
 
-guint spino_cursor_count(SpinoCursor* self);
+gsize spino_cursor_count(SpinoCursor* self);
 
 gchar* spino_cursor_run_script(SpinoCursor* self, const gchar* script);
 

@@ -1,28 +1,21 @@
 #ifndef CURSOR_WRAPPER_H
 #define CURSOR_WRAPPER_H
 
-#include <napi.h>
-#include "cursor.h"
+#include "Binding.h"
 
-
-class CursorWrapper : public Napi::ObjectWrap<CursorWrapper> 
+class CursorWrapper : public Napi::ObjectWrap<CursorWrapper>
 {
 public:
-	static Napi::Object Init(Napi::Env env, Napi::Object exports);
-	CursorWrapper(const Napi::CallbackInfo &info);
-	~CursorWrapper();
-	// constructor function
-	static Napi::FunctionReference* constructor;
+    static Napi::Object Init(Napi::Env env, Napi::Object exports);
+    CursorWrapper(const Napi::CallbackInfo &info);
 private:
-	Napi::Value next(const Napi::CallbackInfo &info);
-	Napi::Value hasNext(const Napi::CallbackInfo &info);
-	Napi::Value count(const Napi::CallbackInfo &info);
-	Napi::Value setLimit(const Napi::CallbackInfo &info);
-	Napi::Value toArray(const Napi::CallbackInfo &info);
-    Napi::Value runScript(const Napi::CallbackInfo &info);
-
-	shared_ptr<Spino::Cursor> cursor;
+    Napi::Value next(const Napi::CallbackInfo &info);
+    Napi::Value hasNext(const Napi::CallbackInfo &info);
+    Napi::Value count(const Napi::CallbackInfo &info);
+    Napi::Value setLimit(const Napi::CallbackInfo &info);
+    Napi::Value toArray(const Napi::CallbackInfo &info);
+    Spino::Cursor &get(Napi::Env env) const;
+    Binding::CursorHandle handle;
 };
-
 
 #endif

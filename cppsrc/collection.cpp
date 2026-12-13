@@ -1,6 +1,7 @@
 #include "collection.h"
 #include "rapidjson/writer.h"
 #include "rapidjson/stringbuffer.h"
+#include <set>
 
 namespace Spino
 {
@@ -22,31 +23,22 @@ namespace Spino
 
     void Collection::create_index(const std::string &name)
     {
-        indices.push_back({name});
-
-        auto &index = indices[indices.size() - 1];
-        size_t count = 0;
-
-        NodeListIterator iter = nodes.begin();
-        while (iter != nodes.end())
-        {
-            if ((*iter)->has_member(name))
-            {
-                auto &member = (*iter)->get_member(name);
-                index.index.insert({member, iter});
-                count++;
-            }
-            iter++;
-        }
-
+        ++*version;
+        indices.emplace_back(name);
+        auto &index = indices.back();
+        for (auto it = nodes.begin(); it != nodes.end(); ++it)
+            insert_index_entry(index, it);
     }
 
     void Collection::drop_index(const std::string &name)
     {
+        if (name == "_id")
+            return; // Full scans always use this index.
         for (auto &idx : indices)
         {
             if (idx.field_name == name)
             {
+                ++*version;
                 indices.erase(indices.begin() + (&idx - &indices[0]));
                 return;
             }
@@ -55,32 +47,26 @@ namespace Spino
 
     std::string Collection::find_one(const std::string& query)
     {
-        QueryParser query_parser(indices, query);
-        IndexIteratorRange range;
-        auto instructions = query_parser.parse_query(range);
-        executor.set_instructions(instructions);
-        auto iter = range.first;
-        while (iter != range.second)
-        {
-            if(executor.execute_query(*iter->second) == true)
-            {
-                sb.Clear();
-                writer.Reset(sb);
-                (*iter->second)->stringify(writer);
-                return std::string(sb.GetString(), sb.GetSize());
-            }
-            else {
-                iter++;
-            }
-        }
-        return "";
+        const auto *doc = find_one_dom(query);
+        if (!doc)
+            return "";
+        sb.Clear();
+        writer.Reset(sb);
+        doc->stringify(writer);
+        return std::string(sb.GetString(), sb.GetSize());
     }
 
     DomView *Collection::find_one_dom(const std::string &query)
     {
-        auto cursor = find(query);
-        DomView *next = cursor->next_dom();
-        return next;
+        QueryParser parser(indices, query);
+        IndexIteratorRange range;
+        executor.set_instructions(parser.parse_query(range));
+        for (auto it = range.first; it != range.second; ++it)
+        {
+            if (executor.execute_query(*it->second))
+                return *it->second;
+        }
+        return nullptr;
     }
 
     DomView *Collection::find_one_dom(const std::string &index_key, const DomView &value)
@@ -101,33 +87,35 @@ namespace Spino
 
     shared_ptr<Cursor> Collection::find(const std::string &query)
     {
-        return shared_ptr<Cursor>(new Cursor(get_indices(), query));
+        return std::make_shared<Cursor>(get_indices(), query);
     }
 
     size_t Collection::drop(const std::string &query, size_t limit)
     {
         size_t ret = 0;
-        bool jwenabled = jw.get_enabled();
-        jw.set_enabled(false);
+        const bool limited = jw.get_enabled() && limit < nodes.size();
+        std::vector<uint64_t> removed;
 
-        while ((ret < limit) && (nodes.size() > 0))
+        if (limit == 0 || nodes.empty())
+            return 0;
+
+        QueryParser parser(indices, query);
+        IndexIteratorRange range;
+        executor.set_instructions(parser.parse_query(range));
+        // Erasing from a multimap invalidates only the erased entry.
+        for (auto it = range.first; it != range.second && ret < limit;)
         {
-            auto cursor = find(query);
-            if (cursor->has_next())
-            {
-                auto iter = cursor->get_iter();
-                drop_one_by_iter(iter->second);
-                ret++;
-            }
-            else
-            {
-                break;
-            }
+            const auto current = it++;
+            const auto row = current->second;
+            if (!executor.execute_query(*row))
+                continue;
+            if (limited)
+                removed.push_back((*row)->get_member("_id").get_uint());
+            drop_one_by_iter(row, &parser.scan_index(), current);
+            ++ret;
         }
 
-        jw.set_enabled(jwenabled);
-
-        if (jw.get_enabled()) {
+        if (ret && jw.get_enabled()) {
 
             rapidjson::StringBuffer sb;
             rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
@@ -139,177 +127,190 @@ namespace Spino
             writer.Key("query");
             writer.String(query.c_str());
             writer.Key("limit");
-            writer.Int(limit);
+            writer.Uint64(ret);
+            // Secondary indexes are not persisted. A limit can select different
+            // rows when the same predicate is evaluated in primary-key order.
+            if (limited && ret == limit)
+            {
+                writer.Key("ids");
+                writer.StartArray();
+                for (auto id : removed)
+                    writer.Uint64(id);
+                writer.EndArray();
+            }
 
             writer.EndObject();
-            jw.append(sb.GetString());
+            jw.append(sb.GetString(), sb.GetSize());
         }
         return ret;
     }
 
+    bool Collection::replay_drop(const std::string &query, const DomView &ids, uint64_t count)
+    {
+        std::multiset<uint64_t> wanted;
+        for (auto it = ids.element_begin(); it != ids.element_end(); ++it)
+        {
+            if (it->get_type() != DOM_NODE_TYPE_UINT)
+                return false;
+            wanted.insert(it->get_uint());
+        }
+        if (wanted.size() != count)
+            return false;
+
+        // Verify the entire selection before modifying the collection.
+        std::vector<NodeListIterator> matches;
+        auto cursor = find(query);
+        while (!wanted.empty() && cursor->has_next())
+        {
+            auto row = cursor->get_iter()->second;
+            auto id = cursor->next_dom()->get_member("_id").get_uint();
+            auto found = wanted.find(id);
+            if (found != wanted.end())
+            {
+                matches.push_back(row);
+                wanted.erase(found);
+            }
+        }
+        if (!wanted.empty())
+            return false;
+        for (auto row : matches)
+            drop_one_by_iter(row);
+        return true;
+    }
+
+    bool Collection::is_document(const DomNode *node)
+    {
+        if (!node || node->get_type() != DOM_NODE_TYPE_OBJECT)
+            return false;
+        const auto *key = node->find_member("_id");
+        return !key || key->get_type() == DOM_NODE_TYPE_UINT;
+    }
+
     void Collection::upsert(const std::string &query, DomNode *replacement)
     {
+        if (!is_document(replacement))
+            return;
         drop(query);
         append(replacement);
     }
 
     bool Collection::upsert(const std::string &query, const std::string &json)
     {
-        Parser parser;
-        DomNode *dom = parser.parse(json);
-        if (dom == nullptr)
-        {
+        OwnedNode dom(DomNode::from_json(json));
+        if (!is_document(dom.get()))
             return false;
-        }
-        else
-        {
-            upsert(query, dom);
-            return true;
-        }
+        upsert(query, dom.get());
+        dom.release();
+        return true;
     }
 
     bool Collection::update(const std::string& query, const std::string& json)
     {
-        Parser parser;
-        DomNode *dom = parser.parse(json);
-        if (dom == nullptr)
-        {
+        OwnedNode dom(DomNode::from_json(json));
+        if (!is_document(dom.get()))
             return false;
-        }
-        else
-        {
-            update(query, dom);
-            dom_node_allocator.delete_object(dom);
-            return true;
-        }
+        update(query, dom.get());
+        return true;
     }
 
-    void Collection::update(const std::string &query, DomNode* node) 
+    void Collection::update(const std::string &query, DomNode* node)
     {
-        bool updated = false;
+        if (!is_document(node))
+            return;
         QueryParser query_parser(indices, query);
         IndexIteratorRange range;
-        auto instructions = query_parser.parse_query(range);
-        executor.set_instructions(instructions);
-        auto iter = range.first;
-        while (iter != range.second)
-        {
-            if(executor.execute_query(*iter->second) == true)
-            {
-                remove_index_entries(iter->second);
-                merge_docs(*iter->second, node);
-                insert_index_entries(iter->second);
-                updated = true;
-                break;
-            }
-            else {
-                iter++;
-            }
-        }
+        executor.set_instructions(query_parser.parse_query(range));
 
-        if (updated)
+        // Only fields present in the patch can invalidate an index key.
+        std::vector<Index*> affected;
+        for (auto &index : indices)
+            if (node->has_member(index.field_name))
+                affected.push_back(&index);
+
+        // Defer changes to indexed fields so the scan remains stable.
+        std::vector<NodeListIterator> matches;
+        bool updated = false;
+        for (auto it = range.first; it != range.second; ++it)
         {
-            append_update_journal(query, node);
+            if (!executor.execute_query(*it->second))
+                continue;
+            updated = true;
+            if (affected.empty())
+                merge_docs(*it->second, node);
+            else
+                matches.push_back(it->second);
         }
+        for (auto match : matches)
+        {
+            for (auto *index : affected)
+                remove_index_entry(*index, match);
+            merge_docs(*match, node);
+            for (auto *index : affected)
+                insert_index_entry(*index, match);
+        }
+        if (updated)
+            ++*version;
+        if (updated && jw.get_enabled())
+            journal_document(node, &query);
     }
 
-    void Collection::append_update_journal(const std::string& query, DomNode* node)
+    void Collection::journal_document(const DomNode *node, const std::string *query)
     {
-        if (jw.get_enabled())
+        sb.Clear();
+        writer.Reset(sb);
+        node->stringify(writer);
+
+        rapidjson::StringBuffer record;
+        rapidjson::Writer<rapidjson::StringBuffer> out(record);
+        out.StartObject();
+        out.Key("cmd");
+        out.String(query ? "update" : "append");
+        out.Key("collection");
+        out.String(name.c_str());
+        if (query)
         {
-            rapidjson::StringBuffer sb;
-            rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
-            writer.StartObject();
-            writer.Key("cmd");
-            writer.String("update");
-            writer.Key("collection");
-            writer.String(name.c_str());
-            writer.Key("query");
-            writer.String(query.c_str());
-            writer.Key("document");
-
-            rapidjson::StringBuffer sbdoc;
-            rapidjson::Writer<rapidjson::StringBuffer> docwriter(sbdoc);
-            node->stringify(docwriter);
-            writer.String(sbdoc.GetString());
-
-            writer.EndObject();
-            jw.append(sb.GetString());
+            out.Key("query");
+            out.String(query->c_str());
         }
+        out.Key("document");
+        out.String(sb.GetString(), sb.GetSize());
+        out.EndObject();
+        jw.append(record.GetString(), record.GetSize());
     }
 
     void Collection::append(DomNode *node)
     {
-        if (node->get_type() != DOM_NODE_TYPE_OBJECT)
-        {
-            cout << "Error: Can only append objects to collections" << endl;
+        if (!node || node->get_type() != DOM_NODE_TYPE_OBJECT)
             return;
-        }
 
-        if (node->has_member("_id") == false)
-        {
-            DomNode *id_node = dom_node_allocator.make();
-            id_node->set_uint(id++);
-            node->add_member("_id", id_node);
-        }
-        else
-        {
-            auto &id_node = node->get_member("_id");
-            if (id_node.get_type() == DOM_NODE_TYPE_UINT)
-            {
-                if (id_node.get_uint() >= id)
-                {
-                    id = id_node.get_uint() + 1;
-                }
-            }
-            else
-            {
-                cout << "Error: _id must be an unsigned integer" << endl;
-                return;
-            }
-        }
+        const auto *key = node->find_member("_id");
+        if (!key)
+            node->add_member("_id", dom_node_allocator.make(id++));
+        else if (key->get_type() != DOM_NODE_TYPE_UINT)
+            return;
+        else if (key->get_uint() >= id)
+            id = key->get_uint() + 1;
 
+        ++*version;
         nodes.emplace_back(node);
 
         auto end = nodes.end();
         end--;
 
-        insert_index_entries(end);
+        for (auto &index : indices)
+            insert_index_entry(index, end);
 
         if (jw.get_enabled())
-        {
-            rapidjson::StringBuffer sb;
-            rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
-            writer.StartObject();
-            writer.Key("cmd");
-            writer.String("append");
-            writer.Key("collection");
-            writer.String(name.c_str());
-            writer.Key("document");
-
-            rapidjson::StringBuffer sbdoc;
-            rapidjson::Writer<rapidjson::StringBuffer> docwriter(sbdoc);
-            node->stringify(docwriter);
-            writer.String(sbdoc.GetString());
-
-            writer.EndObject();
-            jw.append(sb.GetString());
-        }
+            journal_document(node);
     }
 
     bool Collection::append(const std::string &json)
     {
-        Parser parser;
-        DomNode *node = parser.parse(json);
-        if (node == nullptr)
-        {
+        OwnedNode node(DomNode::from_json(json));
+        if (!is_document(node.get()))
             return false;
-        }
-        else
-        {
-            append(node);
-            return true;
-        }
+        append(node.release());
+        return true;
     }
 
     size_t Collection::size()
@@ -317,14 +318,26 @@ namespace Spino
         return nodes.size();
     }
 
+    void Collection::print()
+    {
+        for (const auto *node : nodes)
+            std::cout << node->stringify() << '\n';
+    }
+
     std::vector<Index>* Collection::get_indices() { return &indices; }
 
     void Collection::clear()
     {
+        if (jw.get_enabled())
+        {
+            drop("{}", SIZE_MAX);
+            return;
+        }
         for (auto &node : nodes)
         {
             dom_node_allocator.delete_object(node);
         }
+        ++*version;
         nodes.clear();
 
         for (auto &index : indices)
@@ -333,43 +346,39 @@ namespace Spino
         }
     }
 
-    void Collection::drop_one_by_iter(NodeListIterator iter)
+    void Collection::drop_one_by_iter(NodeListIterator iter, const Index *source, IndexIterator position)
     {
-        remove_index_entries(iter);
+        // A scan already located the exact entry, even for duplicate keys.
+        for (auto &index : indices)
+        {
+            if (&index == source)
+                index.index.erase(position);
+            else
+                remove_index_entry(index, iter);
+        }
 
         dom_node_allocator.delete_object(*iter);
+        ++*version;
         nodes.erase(iter);
     }
 
-    void Collection::insert_index_entries(NodeListIterator iter)
+    void Collection::insert_index_entry(Index &index, NodeListIterator row)
     {
-        for (auto &index : indices)
-        {
-            if ((*iter)->has_member(index.field_name))
-            {
-                DomView member = (*iter)->get_member(index.field_name);
-                index.index.insert(std::make_pair(member, iter));
-            }
-        }
+        if (const auto *value = (*row)->find_member(index.field_name.c_str()))
+            index.index.emplace_hint(index.index.end(), *value, row);
     }
 
-    void Collection::remove_index_entries(NodeListIterator iter)
+    void Collection::remove_index_entry(Index &index, NodeListIterator row)
     {
-        for (auto &index : indices)
+        if (const auto *value = (*row)->find_member(index.field_name.c_str()))
         {
-            if ((*iter)->has_member(index.field_name))
+            auto range = index.index.equal_range(*value);
+            for (auto it = range.first; it != range.second; ++it)
             {
-                DomView value = (*iter)->get_member(index.field_name);
-                auto range = index.index.equal_range(value);
-                auto it = range.first;
-                while (it != range.second)
+                if (it->second == row)
                 {
-                    if (it->second == iter)
-                    {
-                        index.index.erase(it);
-                        break;
-                    }
-                    ++it;
+                    index.index.erase(it);
+                    break;
                 }
             }
         }
@@ -377,39 +386,44 @@ namespace Spino
 
     void Collection::to_not_bson(std::ostream &os)
     {
-        for (auto &node : nodes)
+        if (nodes.empty())
+            return;
+
+        // Reuse one buffer, batching small writes without buffering the database.
+        std::vector<char> buffer;
+        constexpr size_t batch = 64 * 1024;
+        buffer.reserve(batch);
+        for (const auto *node : nodes)
         {
-            os.put(DOM_NODE_TYPE_OBJECT);
-            node->to_not_bson(os);
+            buffer.push_back(DOM_NODE_TYPE_OBJECT);
+            node->to_not_bson_buff(buffer);
+            if (buffer.size() >= batch)
+            {
+                os.write(buffer.data(), buffer.size());
+                buffer.clear();
+            }
         }
+        if (!buffer.empty())
+            os.write(buffer.data(), buffer.size());
     }
 
     void Collection::merge_docs(DomNode* dst, const DomView* src)
     {
-        for(auto iter = src->member_begin(); iter != src->member_end(); iter++)
+        for (auto iter = src->member_begin(); iter != src->member_end(); ++iter)
         {
-            if(dst->has_member(iter.get_key()) == false)
+            auto *current = dst->get_member_node(iter.get_key());
+            const auto &value = iter.get_value();
+            if (!current)
             {
-                DomNode* other = dom_node_allocator.make();
-                other->copy(&(iter.get_value()));
-                dst->add_member(iter.get_key(), other);
+                OwnedNode added(dom_node_allocator.make());
+                added->copy(&value);
+                dst->add_member(iter.get_key(), added.get());
+                added.release();
             }
+            else if (value.get_type() == DOM_NODE_TYPE_OBJECT && current->get_type() == DOM_NODE_TYPE_OBJECT)
+                merge_docs(current, &value);
             else
-            {
-                if(iter.get_value().get_type() == DOM_NODE_TYPE_OBJECT)
-                {
-                    merge_docs(dst->get_member_node(iter.get_key()), &iter.get_value());
-                }
-                else
-                {
-                    dst->remove_member(iter.get_key());
-
-                    DomNode* other = dom_node_allocator.make();
-                    other->copy(&(iter.get_value()));
-                    dst->add_member(iter.get_key(), other);
-                }
-            }
+                current->copy(&value);
         }
     }
-
 }

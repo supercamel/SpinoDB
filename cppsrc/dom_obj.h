@@ -2,12 +2,20 @@
 #define DOM_OBJ_INCLUDED
 
 #include <map>
+#if __cplusplus >= 201703L && __has_include(<memory_resource>)
+#include <memory_resource>
+#endif
+#include <string>
 #include "objpool.h"
 #include "rapidjson/writer.h"
 #include "rapidjson/stringbuffer.h"
 
 namespace Spino {
-    typedef std::map<const char*, class DomNode*, bool(*)(const char*, const char*)> DomMapType;
+#ifdef __cpp_lib_memory_resource
+    using DomMapType = std::pmr::map<std::string, class DomNode*, std::less<>>;
+#else
+    using DomMapType = std::map<std::string, class DomNode*, std::less<>>;
+#endif
     class MemberIterator 
     {
         public:
@@ -46,8 +54,7 @@ namespace Spino {
 
             const char* get_key()
             {
-                const char* result = it->first;
-                return result;
+                return it->first.c_str();
             }
 
             const class DomView& get_value();
@@ -65,6 +72,7 @@ namespace Spino {
             DomObject();
             ~DomObject();
             bool has_member(const char* name) const;
+            DomNode* find_member(const char* name) const;
             void append(const char* member, class DomNode* val);
             void remove(const char* member);
 
@@ -81,7 +89,7 @@ namespace Spino {
     };
 
     typedef ObjectAllocator<DomObject, 1024> DomObjectAllocatorType;
-    extern DomObjectAllocatorType dom_object_allocator;
+    extern SPINO_POOL_STORAGE DomObjectAllocatorType dom_object_allocator;
 
 }
 

@@ -18,8 +18,9 @@ typedef enum {
     SPINO_VALUETYPE_UNDEFINED
 } SpinoVALUETYPE;
 
-#define SPINO_VALUETYPE (spino_valuetype_get_type())
-
+GType spino_valuetype_get_type(void) G_GNUC_CONST;
+#define SPINO_TYPE_VALUETYPE (spino_valuetype_get_type())
+#define SPINO_VALUETYPE SPINO_TYPE_VALUETYPE
 
 
 #define SPINO_TYPE_MEMBER_ITERATOR (spino_member_iterator_get_type())
@@ -43,7 +44,7 @@ void spino_member_iterator_next(SpinoMemberIterator* iter);
  * @iter: the self
  * Returns: (transfer full):
  */
-const gchar* spino_member_iterator_get_name(SpinoMemberIterator* iter);
+gchar* spino_member_iterator_get_name(SpinoMemberIterator* iter);
 
 /**
  * spino_member_iterator_get_view:
@@ -85,24 +86,39 @@ gint64 spino_docview_get_int(SpinoDocView* self);
 guint64 spino_docview_get_uint(SpinoDocView* self);
 double spino_docview_get_double(SpinoDocView* self);
 gboolean spino_docview_get_bool(SpinoDocView* self);
-const gchar* spino_docview_get_string(SpinoDocView* self);
+
+/**
+ * spino_docview_get_string:
+ * @self: the document view
+ * Returns: (transfer full) (nullable): A copy of the string or %NULL.
+ */
+gchar* spino_docview_get_string(SpinoDocView* self);
 
 SpinoVALUETYPE spino_docview_get_value_type(SpinoDocView* self);
 
 gboolean spino_docview_has_member(SpinoDocView* self, const gchar* name);
 SpinoVALUETYPE spino_docview_get_member_type(SpinoDocView* self, const gchar* name);
 
-int spino_docview_get_int_member(SpinoDocView* self, const gchar* name);
-guint spino_docview_get_uint_member(SpinoDocView* self, const gchar* name);
+/* Integer getters return -1 (signed) or 0 (unsigned) for missing,
+ * non-integer or out-of-range values. */
+gint64 spino_docview_get_int_member(SpinoDocView* self, const gchar* name);
+guint64 spino_docview_get_uint_member(SpinoDocView* self, const gchar* name);
 gboolean spino_docview_get_bool_member(SpinoDocView* self, const gchar* name);
 double spino_docview_get_double_member(SpinoDocView* self, const gchar* name);
-const gchar* spino_docview_get_string_member(SpinoDocView* self, const gchar* name);
+
+/**
+ * spino_docview_get_string_member:
+ * @self: the document view
+ * @name: the member name
+ * Returns: (transfer full) (nullable): A copy of the string or %NULL.
+ */
+gchar* spino_docview_get_string_member(SpinoDocView* self, const gchar* name);
 
 /**
  * spino_docview_get_member:
  * @self: the self
  * @name: the json object key to retrieve
- * Returns: (transfer full):
+ * Returns: (transfer full) (nullable): The member view or %NULL if absent.
  */
 SpinoDocView* spino_docview_get_member(SpinoDocView* self, const gchar* name);
 
@@ -123,9 +139,10 @@ SpinoMemberIterator* spino_docview_member_end(SpinoDocView* self);
 /**
  * spino_docview_get_element:
  * @self: the self
- * Returns: (transfer full):
+ * @index: zero-based element position
+ * Returns: (transfer full) (nullable): The element view or %NULL if absent.
  */
-SpinoDocView* spino_docview_get_element(SpinoDocView* self, guint index);
+SpinoDocView* spino_docview_get_element(SpinoDocView* self, gsize index);
 
 /**
  * spino_docview_begin:

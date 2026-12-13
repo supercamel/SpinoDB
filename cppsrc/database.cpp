@@ -1,9 +1,22 @@
 #include "database.h"
 #include <memory>
-#include <sstream>
+#include <algorithm>
 
 namespace Spino
 {
+    // Importing a snapshot and replaying a journal must never log new changes.
+    class PauseJournal
+    {
+        JournalWriter &writer;
+        bool enabled;
+    public:
+        explicit PauseJournal(JournalWriter &jw) : writer(jw), enabled(jw.get_enabled())
+        {
+            writer.set_enabled(false);
+        }
+        ~PauseJournal() { writer.set_enabled(enabled); }
+    };
+
     Database::Database()
     {
         kvstore = new Collection("__SpinoKeyValueStore__", jw);
@@ -19,38 +32,26 @@ namespace Spino
 
     Collection* Database::get_collection(const std::string &name)
     {
-        if (std::string(name) == std::string("__SpinoKeyValueStore__"))
-        {
+        if (name == "__SpinoKeyValueStore__")
             return kvstore;
-        }
+        auto found = by_name.find(name);
+        if (found != by_name.end())
+            return found->second;
 
-        for (auto col : collections)
-        {
-            if (std::string(col->get_name()) == name)
-            {
-                return col;
-            }
-        }
-
-        collections.push_back(new Collection(name, jw));
-        return collections.back();
+        auto *col = new Collection(name, jw);
+        collections.push_back(col);
+        by_name.emplace(name, col);
+        return col;
     }
 
     bool Database::has_collection(const std::string &name) const
     {
-        for (auto col : collections)
-        {
-            if (col->get_name() == name)
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return by_name.find(name) != by_name.end();
     }
 
     vector <string> Database::listCollections() const {
         vector <string> collectionNames;
+        collectionNames.reserve(collections.size());
         for (auto collection: collections) {
             collectionNames.push_back(collection->get_name());
         }
@@ -58,215 +59,148 @@ namespace Spino
     }
 
 
-    void Database::drop_collection(const std::string &name) {
-        for (auto iter = collections.begin(); iter != collections.end(); iter++) {
-            if (std::string((*iter)->get_name()) == name) {
-                Collection *col = *iter;
-                collections.erase(iter);
-                delete col;
-                if (jw.get_enabled()) {
-                    rapidjson::StringBuffer sb;
-                    rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
-                    writer.StartObject();
-                    writer.Key("cmd");
-                    writer.String("dropCollection");
-                    writer.Key("collection");
-                    writer.String(name.c_str());
+    void Database::drop_collection(const std::string &name)
+    {
+        auto found = by_name.find(name);
+        if (found == by_name.end())
+            return;
 
-                    writer.EndObject();
-                    jw.append(sb.GetString());
-                }
-                return;
+        // The caller may have passed a reference to this collection's name.
+        std::unique_ptr<Collection> col(found->second);
+        by_name.erase(found);
+        collections.erase(std::find(collections.begin(), collections.end(), col.get()));
+        if (jw.get_enabled())
+        {
+            rapidjson::StringBuffer sb;
+            rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
+            writer.StartObject();
+            writer.Key("cmd");
+            writer.String("dropCollection");
+            writer.Key("collection");
+            writer.String(col->get_name().c_str());
+            writer.EndObject();
+            jw.append(sb.GetString(), sb.GetSize());
+        }
+    }
+
+    const DomView *Database::lookup_key(const std::string &key) const
+    {
+        DomNode probe(key);
+        // The internal collection is accessible via get_collection, so callers
+        // can remove its secondary index. Preserve lookup semantics in that case.
+        for (const auto &index : kvstore->indices)
+        {
+            if (index.field_name == "k")
+            {
+                auto range = index.index.equal_range(probe);
+                for (auto it = range.first; it != range.second; ++it)
+                    if (it->first == probe)
+                        return *it->second;
+                return nullptr;
             }
         }
+        return kvstore->find_one_dom("{k:\"" + escape(key) + "\"}");
+    }
+
+    void Database::store_value(const std::string &key, OwnedNode value)
+    {
+        OwnedNode doc(dom_node_allocator.make());
+        doc->set_object();
+        doc->add_member("v", value.release());
+        auto *key_node = dom_node_allocator.make(key);
+        doc->add_member("k", key_node);
+
+        // Keep the existing drop/append journal format and generated IDs.
+        auto index = std::find_if(kvstore->indices.begin(), kvstore->indices.end(),
+            [](const Index &i) { return i.field_name == "k"; });
+        if (jw.get_enabled() || index == kvstore->indices.end())
+            kvstore->drop("{k:\"" + escape(key) + "\"}", SIZE_MAX);
+        else
+        {
+            auto range = index->index.equal_range(*key_node);
+            for (auto it = range.first; it != range.second;)
+            {
+                auto current = it++;
+                if (current->first == *key_node)
+                    kvstore->drop_one_by_iter(current->second, &*index, current);
+            }
+        }
+        kvstore->append(doc.release());
+    }
+
+    const DomView *Database::get_value(const std::string &key) const
+    {
+        const auto *row = lookup_key(key);
+        return row ? row->find_member("v") : nullptr;
     }
 
     void Database::set_bool_value(const std::string &key, bool value)
     {
-        DomNode *doc = dom_node_allocator.make();
-        doc->set_object();
-
-        DomNode *val = dom_node_allocator.make();
-        val->set_bool(value);
-
-        DomNode* k = dom_node_allocator.make();
-        k->set_string(key.c_str(), key.length(), true);
-
-        doc->add_member("v", val);
-        doc->add_member("k", k);
-
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        kvstore->drop(query, UINT32_MAX);
-        kvstore->append(doc);
+        store_value(key, OwnedNode(dom_node_allocator.make(value)));
     }
 
     bool Database::get_bool_value(const std::string &key) const
     {
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        DomView *result = kvstore->find_one_dom(query.c_str());
-        if (result)
-        {
-            return result->get_member("v").get_bool();
-        }
-        return false;
+        const auto *v = get_value(key);
+        return v && v->get_type() == DOM_NODE_TYPE_BOOL ? v->get_bool() : false;
     }
 
-    void Database::set_int_value(const std::string &key, int value)
+    void Database::set_int_value(const std::string &key, int64_t value)
     {
-        DomNode *doc = dom_node_allocator.make();
-        doc->set_object();
-
-        DomNode *val = dom_node_allocator.make();
-        val->set_int(value);
-        doc->add_member("v", val);
-
-        DomNode* k = dom_node_allocator.make();
-        k->set_string(key.c_str(), key.length(), true);
-        doc->add_member("k", k);
-
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        kvstore->drop(query.c_str(), UINT32_MAX);
-        kvstore->append(doc);
+        store_value(key, OwnedNode(dom_node_allocator.make(value)));
     }
 
-    int Database::get_int_value(const std::string &key) const
+    int64_t Database::get_int_value(const std::string &key) const
     {
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        DomView *result = kvstore->find_one_dom(query);
-        if (result)
-        {
-            return result->get_member("v").get_int();
-        }
-        return -1;
+        const auto *v = get_value(key);
+        if (v && v->get_type() == DOM_NODE_TYPE_UINT && v->get_uint() <= INT64_MAX)
+            return static_cast<int64_t>(v->get_uint());
+        return v && v->get_type() == DOM_NODE_TYPE_INT ? v->get_int() : 0;
     }
 
-    void Database::set_uint_value(const std::string &key, unsigned int value)
+    void Database::set_uint_value(const std::string &key, uint64_t value)
     {
-        DomNode *doc = dom_node_allocator.make();
-        doc->set_object();
-
-        DomNode *val = dom_node_allocator.make();
-        val->set_uint(value);
-        doc->add_member("v", val);
-
-        DomNode* k = dom_node_allocator.make();
-        k->set_string(key.c_str(), key.length(), true);
-        doc->add_member("k", k);
-
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        kvstore->drop(query, UINT32_MAX);
-        kvstore->append(doc);
+        store_value(key, OwnedNode(dom_node_allocator.make(value)));
     }
 
-    unsigned int Database::get_uint_value(const std::string &key) const
+    uint64_t Database::get_uint_value(const std::string &key) const
     {
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        DomView *result = kvstore->find_one_dom(query);
-        if (result)
-        {
-            return result->get_member("v").get_uint();
-        }
-        return -1;
+        const auto *v = get_value(key);
+        if (v && v->get_type() == DOM_NODE_TYPE_INT && v->get_int() >= 0)
+            return static_cast<uint64_t>(v->get_int());
+        return v && v->get_type() == DOM_NODE_TYPE_UINT ? v->get_uint() : 0;
     }
 
     void Database::set_double_value(const std::string &key, double value)
     {
-        DomNode *doc = dom_node_allocator.make();
-        doc->set_object();
-
-        DomNode *val = dom_node_allocator.make();
-        val->set_double(value);
-        doc->add_member("v", val);
-
-        DomNode* k = dom_node_allocator.make();
-        k->set_string(key.c_str(), key.length(), true);
-        doc->add_member("k", k);
-
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        kvstore->drop(query, UINT32_MAX);
-        kvstore->append(doc);
+        store_value(key, OwnedNode(dom_node_allocator.make(value)));
     }
 
     double Database::get_double_value(const std::string &key) const
     {
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        DomView *result = kvstore->find_one_dom(query);
-        if (result)
-        {
-            return result->get_member("v").get_double();
-        }
-        return 0.0;
+        const auto *v = get_value(key);
+        return v && v->get_type() == DOM_NODE_TYPE_DOUBLE ? v->get_double() : 0.0;
     }
 
     void Database::set_string_value(const std::string &key, const std::string &value)
     {
-        DomNode *doc = dom_node_allocator.make();
-        doc->set_object();
-
-        DomNode *val = dom_node_allocator.make();
-        val->set_string(value.c_str(), value.length(), true);
-        doc->add_member("v", val);
-
-        DomNode* k = dom_node_allocator.make();
-        k->set_string(key.c_str(), key.length(), true);
-        doc->add_member("k", k);
-
-
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-
-        kvstore->drop(query, UINT32_MAX);
-        kvstore->append(doc);
+        store_value(key, OwnedNode(dom_node_allocator.make(value)));
     }
 
-    const char* Database::get_string_value(const std::string &key) const
+    const char *Database::get_string_value(const std::string &key) const
     {
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        const DomView *result = kvstore->find_one_dom(query);
-        if (result)
-        {
-            return result->get_member("v").get_string();
-        }
-        
-        return "";
+        const auto *v = get_value(key);
+        return v && v->is_string() ? v->get_string() : "";
     }
 
     bool Database::has_key(const std::string &key) const
     {
-        std::string query = "{k:\"";
-        query += key;
-        query += "\"}";
-        const DomView *result = kvstore->find_one_dom(query);
-        if (result)
-        {
-            return true;
-        }
-        return false;
+        return lookup_key(key) != nullptr;
     }
 
     FILE_ERROR Database::save(const std::string &path) const
     {
-        std::string tmppath = path;
-        ofstream out(tmppath, ios::out | ios::binary);
+        ofstream out(path, ios::out | ios::binary);
         if (!out)
         {
             return FILE_ERROR_WRITE_ERROR;
@@ -281,7 +215,7 @@ namespace Spino
         for (auto &col : collections)
         {
             out.put(DOM_NODE_TYPE_ARRAY);
-            const std::string col_name = col->get_name();
+            const std::string &col_name = col->get_name();
             out.write(col_name.c_str(), col_name.length() + 1);
             col->to_not_bson(out);
             out.put(0x00);
@@ -289,6 +223,8 @@ namespace Spino
         out.put(0x00);
         out.flush();
         out.close();
+        if (!out)
+            return FILE_ERROR_WRITE_ERROR;
 
         // clear the journal
         if (jw.get_enabled())
@@ -309,48 +245,55 @@ namespace Spino
             return FILE_ERROR_PARSE_ERROR;
         }
 
+        // Stage collections with this database's journal. A failed load must
+        // leave the current rows, indexes and outstanding handles untouched.
+        PauseJournal pause(jw);
+        auto keys = std::make_unique<Collection>("__SpinoKeyValueStore__", jw);
+        keys->create_index("k");
+        std::vector<std::unique_ptr<Collection>> loaded;
+        std::unordered_map<std::string, Collection*> names;
+        int marker = ifile.get();
+        if (marker != DOM_NODE_TYPE_ARRAY)
+            return FILE_ERROR_PARSE_ERROR;
+        while (marker == DOM_NODE_TYPE_ARRAY)
+        {
+            std::string name;
+            if (!std::getline(ifile, name, '\0') || ifile.eof())
+                return FILE_ERROR_PARSE_ERROR;
+            Collection *col = keys.get();
+            if (name != keys->get_name())
+            {
+                loaded.push_back(std::make_unique<Collection>(name, jw));
+                col = loaded.back().get();
+                if (!names.emplace(name, col).second)
+                    return FILE_ERROR_PARSE_ERROR;
+            }
+            while ((marker = ifile.get()) == DOM_NODE_TYPE_OBJECT)
+            {
+                OwnedNode doc(dom_node_allocator.make());
+                doc->set_object();
+                doc->from_not_bson(ifile, DOM_NODE_TYPE_OBJECT);
+                if (!ifile || !Collection::is_document(doc.get()))
+                    return FILE_ERROR_PARSE_ERROR;
+                col->append(doc.get());
+                doc.release();
+            }
+            if (marker != 0)
+                return FILE_ERROR_PARSE_ERROR;
+            marker = ifile.get();
+        }
+        if (marker != 0 || ifile.peek() != EOF)
+            return FILE_ERROR_PARSE_ERROR;
+
+        collections.reserve(loaded.size());
         delete kvstore;
-        kvstore = new Collection("__SpinoKeyValueStore__", jw);
-        kvstore->create_index("k");
-
-        for(auto &col : collections)
-        {
+        kvstore = keys.release();
+        for (auto *col : collections)
             delete col;
-        }
-        collections.erase(collections.begin(), collections.end());
-
-
-        while (ifile.get() == DOM_NODE_TYPE_ARRAY)
-        {
-            std::string col_name;
-            while (ifile.peek() != 0x00)
-            {
-                col_name += ifile.get();
-            }
-            ifile.get();
-
-            if (col_name == std::string("__SpinoKeyValueStore__"))
-            {
-                while (ifile.get() == DOM_NODE_TYPE_OBJECT)
-                {
-                    DomNode *doc = dom_node_allocator.make();
-                    doc->set_object();
-                    doc->from_not_bson(ifile, DOM_NODE_TYPE_OBJECT);
-                    kvstore->append(doc);
-                }
-            }
-            else
-            {
-                auto col = get_collection(col_name.c_str());
-                while (ifile.get() == DOM_NODE_TYPE_OBJECT)
-                {
-                    DomNode *doc = dom_node_allocator.make();
-                    doc->set_object();
-                    doc->from_not_bson(ifile, DOM_NODE_TYPE_OBJECT);
-                    col->append(doc);
-                }
-            }
-        }
+        collections.clear();
+        for (auto &col : loaded)
+            collections.push_back(col.release());
+        by_name.swap(names);
         return FILE_ERROR_NONE;
     }
 
@@ -439,81 +382,70 @@ namespace Spino
         jw.set_enabled(false);
     }
 
-    void Database::consolidate(const std::string &path)
+    FILE_ERROR Database::consolidate(const std::string &path)
     {
-        bool priorState = jw.get_enabled();
-        jw.set_enabled(false);
-
-        // read the journal file and execute the commands
+        // Read the journal file and execute the commands.
         std::ifstream file(jw.get_path());
         if (file.is_open())
         {
+            PauseJournal pause(jw);
             std::string line;
             while (std::getline(file, line))
             {
-                std::string result = execute(line);
+                std::string result = execute_command(line, true);
                 if(result != "{\"msg\":\"OK\"}") {
-                    cout << result << endl;
+                    std::cerr << "Journal replay failed: " << result << std::endl;
+                    return FILE_ERROR_PARSE_ERROR;
                 }
             }
             file.close();
         }
 
-        jw.set_enabled(priorState);
-
         // write the db to disk
         // noting that save will also erase the journal
-        save(path);
+        return save(path);
     }
 
     std::string Database::execute(const std::string &json)
     {
-        Parser parser;
-        DomNode *doc = parser.parse(json);
+        return execute_command(json, false);
+    }
+
+    std::string Database::execute_command(const std::string &json, bool replay)
+    {
+        OwnedNode doc(DomNode::from_json(json));
         std::string result;
 
         result = "{\"error\":\"unknown command\"}";
-        if (doc == nullptr)
-        {
-            return "Error: Invalid JSON";
-        }
-
-        if (!doc->has_member("cmd"))
+        const auto *command = doc->find_member("cmd");
+        if (!command)
         {
             result = "{\"error\":\"Missing cmd field\"}";
-            dom_node_allocator.delete_object(doc);
             return result;
         }
 
-        if (!doc->get_member("cmd").is_string())
+        if (!command->is_string())
         {
             result = "{\"error\":\"cmd field must be of type string\"}";
-            dom_node_allocator.delete_object(doc);
             return result;
         }
 
-        std::string cmd = doc->get_member("cmd").get_string();
+        const std::string cmd(command->get_string(), command->get_string_length());
         if (cmd == "count")
         {
-            if (doc->has_member("collection"))
+            size_t count = collections.size();
+            if (const auto *name = doc->find_member("collection"))
             {
-                std::stringstream ss;
-                ss << "{\"r\":1,\"count\":" << collections.size() << "}";
-                result = ss.str();
+                if (!name->is_string())
+                    return "{\"error\":\"collection must be a string\"}";
+                count = get_collection(name->get_string())->size();
             }
-            else
-            {
-                auto col = get_collection(doc->get_member("collection").get_string());
-                std::stringstream ss;
-                ss << "{\"r\":1,\"count\":" << col->size() << "}";
-
-                result = ss.str();
-            }
+            return "{\"r\":1,\"count\":" + std::to_string(count) + "}";
         }
 
-        if (cmd == "dropCollection")
+        else if (cmd == "dropCollection")
         {
-            if (doc->has_member("collection"))
+            if (doc->has_member("collection") && doc->get_member("collection").is_string())
             {
                 drop_collection(doc->get_member("collection").get_string());
                 result = "{\"msg\":\"OK\"}";
@@ -524,7 +456,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "createIndex")
+        else if (cmd == "createIndex")
         {
             if (doc->has_member("collection") && (doc->has_member("field")))
             {
@@ -546,7 +478,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "dropIndex")
+        else if (cmd == "dropIndex")
         {
             if (doc->has_member("collection") && (doc->has_member("field")))
             {
@@ -568,7 +500,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "findOne")
+        else if (cmd == "findOne")
         {
             if (doc->has_member("collection") && doc->has_member("query"))
             {
@@ -590,7 +522,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "find")
+        else if (cmd == "find")
         {
             if (doc->has_member("collection") && doc->has_member("query"))
             {
@@ -633,7 +565,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "append")
+        else if (cmd == "append")
         {
             if (doc->has_member("collection") && doc->has_member("document"))
             {
@@ -661,7 +593,7 @@ namespace Spino
             }
         }
 
-        if(cmd == "update") 
+        else if (cmd == "update")
         {
             if (doc->has_member("collection") && doc->has_member("query") && doc->has_member("document"))
             {
@@ -675,8 +607,8 @@ namespace Spino
                 }
 
                 auto col = get_collection(colnode.get_string());
-                col->update(querynode.get_string(), docnode.get_string());
-                result = "{\"msg\":\"OK\"}";
+                result = col->update(querynode.get_string(), docnode.get_string())
+                    ? "{\"msg\":\"OK\"}" : "{\"error\":\"invalid document\"}";
             }
             else
             {
@@ -684,7 +616,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "upsert")
+        else if (cmd == "upsert")
         {
             if (doc->has_member("collection") && doc->has_member("query") && doc->has_member("document"))
             {
@@ -698,8 +630,8 @@ namespace Spino
                 }
 
                 auto col = get_collection(colnode.get_string());
-                col->upsert(querynode.get_string(), docnode.get_string());
-                result = "{\"msg\":\"OK\"}";
+                result = col->upsert(querynode.get_string(), docnode.get_string())
+                    ? "{\"msg\":\"OK\"}" : "{\"error\":\"invalid document\"}";
             }
             else
             {
@@ -707,7 +639,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "drop")
+        else if (cmd == "drop")
         {
             if (doc->has_member("collection") && doc->has_member("query") && doc->has_member("limit"))
             {
@@ -722,7 +654,14 @@ namespace Spino
                 }
 
                 auto col = get_collection(colnode.get_string());
-                if(limitnode.get_numeric_as_double() < 0.5) {
+                if (replay && doc->has_member("ids"))
+                {
+                    const auto &ids = doc->get_member("ids");
+                    if (ids.get_type() != DOM_NODE_TYPE_ARRAY || limitnode.get_type() != DOM_NODE_TYPE_UINT ||
+                        !col->replay_drop(querynode.get_string(), ids, limitnode.get_uint()))
+                        return "{\"error\":\"Journal deletion does not match the snapshot\"}";
+                }
+                else if(limitnode.get_numeric_as_double() < 0.5) {
                     col->drop(querynode.get_string(), SIZE_MAX);
                 }
                 else {
@@ -737,7 +676,7 @@ namespace Spino
             }
         }
 
-        if (cmd == "getValue")
+        else if (cmd == "getValue")
         {
             if (doc->has_member("key"))
             {
@@ -749,10 +688,8 @@ namespace Spino
                     goto cleanup;
                 }
 
-                std::string query = "{k:\"";
-                query += keynode.get_string();
-                query += "\"}";
-                result = kvstore->find_one(query.c_str());
+                auto *row = lookup_key(keynode.get_string());
+                result = row ? row->stringify() : "";
             }
             else
             {
@@ -760,25 +697,13 @@ namespace Spino
             }
         }
 
-        if (cmd == "setValue")
+        else if (cmd == "setValue")
         {
-            if (doc->has_member("key") && doc->has_member("value"))
+            if (doc->has_member("key") && doc->get_member("key").is_string() && doc->has_member("value"))
             {
-                DomView keynode = doc->get_member("key");
-                DomView valuenode = doc->get_member("value");
-
-                DomNode *newdoc = dom_node_allocator.make();
-                newdoc->set_object();
-
-                DomNode *value = dom_node_allocator.make();
-                value->copy(&valuenode);
-                newdoc->add_member("v", value);
-
-                DomNode *key = dom_node_allocator.make();
-                key->copy(&keynode);
-                newdoc->add_member("k", key);
-
-                kvstore->append(newdoc);
+                OwnedNode value(dom_node_allocator.make());
+                value->copy(&doc->get_member("value"));
+                store_value(doc->get_member("key").get_string(), std::move(value));
                 result = "{\"msg\":\"OK\"}";
             }
             else
@@ -788,7 +713,6 @@ namespace Spino
         }
 
         cleanup:
-            dom_node_allocator.delete_object(doc);
             return result;
     }
 

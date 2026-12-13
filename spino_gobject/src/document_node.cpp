@@ -9,12 +9,7 @@ G_DEFINE_TYPE(SpinoDocNode, spino_docnode, G_TYPE_OBJECT)
 static void spino_docnode_finalize(GObject* object) 
 {
     SpinoDocNode* self = (SpinoDocNode*)(object);
-    if(self->priv != nullptr)  {
-        self->priv->destroy();
-        Spino::dom_node_allocator.delete_object(self->priv);
-        self->priv = nullptr;
-    }
-
+    Spino::dom_node_allocator.delete_object(self->priv);
     G_OBJECT_CLASS(spino_docnode_parent_class)->finalize(object);
 }
 
@@ -24,50 +19,44 @@ static void spino_docnode_class_init(SpinoDocNodeClass* klass)
     gobject_class->finalize = spino_docnode_finalize;
 }
 
-static void spino_docnode_init(SpinoDocNode* self) 
+static void spino_docnode_init(SpinoDocNode* self)
 {
-
+    self->priv = Spino::dom_node_allocator.make();
 }
 
 SpinoDocNode* spino_docnode_new()
 {
-    SpinoDocNode* val = (SpinoDocNode*)g_object_new(SPINO_TYPE_DOCNODE, NULL);
-    val->priv = Spino::dom_node_allocator.make();
-    return val;
+    return (SpinoDocNode*)g_object_new(SPINO_TYPE_DOCNODE, NULL);
 }
 
 void spino_docnode_from_json(SpinoDocNode* self, const gchar* json)
 {
     try {
-        Spino::DomNode* dom = Spino::DomNode::from_json(json);
-        self->priv->destroy();
-        Spino::dom_node_allocator.delete_object(self->priv);
-        self->priv = dom;
-    }
-    catch(std::exception& e) {
-        g_warning("Error parsing json: %s", e.what());
-        self->priv = Spino::dom_node_allocator.make();
+        Spino::OwnedNode parsed(Spino::DomNode::from_json(json));
+        *self->priv = *parsed;
+    } catch (const std::exception &e) {
+        g_warning("Error parsing JSON: %s", e.what());
     }
 }
 
 void spino_docnode_from_view(SpinoDocNode* self, SpinoDocView* view)
 {
-    self->priv->destroy();
-    self->priv->copy(view->priv);
+    if (self->priv == view->priv)
+        return;
+
+    // The view can refer to a child of the destination.
+    Spino::DomNode copy;
+    copy.copy(view->priv);
+    *self->priv = copy;
 }
 
 void spino_docnode_from_json_file(SpinoDocNode* self, const gchar* filename)
 {
     try {
-        Spino::DomNode* dom = Spino::DomNode::from_json_file(filename);
-
-        self->priv->destroy();
-        Spino::dom_node_allocator.delete_object(self->priv);
-        self->priv = dom;
-    }
-    catch(...) {
-        g_warning("Error parsing json");
-        self->priv = Spino::dom_node_allocator.make();
+        Spino::OwnedNode parsed(Spino::DomNode::from_json_file(filename));
+        *self->priv = *parsed;
+    } catch (const std::exception &e) {
+        g_warning("Error reading JSON file: %s", e.what());
     }
 }
 

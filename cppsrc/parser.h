@@ -18,7 +18,7 @@ namespace Spino
     public:
         json_parse_error()
         {
-            msg = nullptr;
+            msg = "JSON parse error";
         }
 
         json_parse_error(std::string _msg)
@@ -40,6 +40,7 @@ namespace Spino
     public:
         Parser()
         {
+            stack.reserve(16);
         }
 
         ~Parser()
@@ -48,81 +49,81 @@ namespace Spino
 
         bool Null()
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_null();
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Bool(bool b)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_bool(b);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Int(int i)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_int(i);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Uint(unsigned u)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_uint(u);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Int64(int64_t i)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_int(i);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Uint64(uint64_t u)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_uint(u);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Double(double d)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_double(d);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool String(const char *str, rapidjson::SizeType length, bool copy)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_string(str, length, copy);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool StartObject()
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_object();
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
         bool Key(const char *str, rapidjson::SizeType length, bool copy)
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_string(str, length, copy);
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
@@ -130,15 +131,13 @@ namespace Spino
         {
             size_t stack_len = stack.size();
             size_t obj_pos = stack_len - memberCount * 2 - 1;
-            DomNode *obj = stack[obj_pos];
+            DomNode *obj = stack[obj_pos].get();
             for (size_t i = obj_pos + 1; i < stack_len; i += 2)
             {
-                if (stack[i]->is_string() == false)
-                {
+                if (!stack[i]->is_string())
                     return false;
-                }
-                obj->add_member(stack[i]->get_string(), stack[i + 1]);
-                dom_node_allocator.delete_object(stack[i]);
+                obj->add_member(stack[i]->get_string(), stack[i + 1].get());
+                stack[i + 1].release();
             }
 
             stack.resize(obj_pos + 1);
@@ -148,9 +147,9 @@ namespace Spino
 
         bool StartArray()
         {
-            DomNode *node = dom_node_allocator.make();
+            OwnedNode node(dom_node_allocator.make());
             node->set_array();
-            stack.push_back(node);
+            stack.push_back(std::move(node));
             return true;
         }
 
@@ -158,10 +157,11 @@ namespace Spino
         {
             size_t stack_len = stack.size();
             size_t arr_pos = stack_len - elementCount - 1;
-            DomNode *arr = stack[arr_pos];
+            DomNode *arr = stack[arr_pos].get();
             for (size_t i = arr_pos + 1; i < stack_len; i++)
             {
-                arr->push_back(stack[i]);
+                arr->push_back(stack[i].get());
+                stack[i].release();
             }
 
             stack.resize(arr_pos + 1);
@@ -207,32 +207,23 @@ namespace Spino
         template <typename T> DomNode* parse_stream(T& stream) 
         {
             stack.clear();
-            rapidjson::Reader reader;
             reader.Parse(stream, *this);
-            if (reader.HasParseError())
+            if (reader.HasParseError() || stack.empty())
             {
                 std::string err_msg = "json parse error: ";
                 err_msg += rapidjson::GetParseError_En(reader.GetParseErrorCode());
                 err_msg += " at ";
                 err_msg += std::to_string(reader.GetErrorOffset());
 
-                // free the stack before throw
-                for(size_t i = 0; i < stack.size(); i++)
-                {
-                    dom_node_allocator.delete_object(stack[i]);
-                }
-
+                stack.clear();
                 throw json_parse_error(err_msg);
             }
-            if (stack.empty())
-            {
-                throw json_parse_error("json parse error: empty document");
-            }
-            DomNode *result = stack[0];
+            DomNode *result = stack[0].release();
             stack.clear();
             return result;
         }
-        std::vector<DomNode *> stack;
+        rapidjson::Reader reader;
+        std::vector<OwnedNode> stack;
     };
 }
 

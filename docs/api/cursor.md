@@ -2,7 +2,9 @@
 
 Cursors are returned by calls to Collection.find() and are used to iterate the results of a query.
 
-Cursors can also apply projections to return only selected fields and can run Squirrel scripts to process query results. 
+In Node.js, a cursor keeps its database alive. Changes to its collection or
+indexes, dropping the collection, or a successful database reload invalidate
+the cursor. Subsequent calls throw. Run `find()` again to obtain a fresh cursor.
  
 
 ## hasNext
@@ -19,7 +21,7 @@ True if there are documents remaining, false if not
 
 ## next
 
-next gets the next document as a JSON string
+Advances to the next matching document.
 
 **Parameters**
 
@@ -27,7 +29,7 @@ None
 
 **Returns**
 
-The next query result as a JSON string
+Node.js returns a JavaScript object or `null` when the cursor is exhausted.
 
 **Example**
 
@@ -40,9 +42,15 @@ while(cursor.hasNext()) {
 }
 ```
 
+## toArray
+
+In Node.js, `cursor.toArray()` consumes the remaining results up to the current
+limit. Calling it again on an exhausted cursor returns an empty array.
+
 ## count
 
-Returns the number of documents that the cursor will retrieve. Note that this will iterate the cursor and can be a (relatively) slow function to call. 
+Counts all matches up to the limit, including results already returned.
+Counting preserves the current position and may scan the remaining matches.
 
 **Parameters**
 
@@ -54,7 +62,9 @@ The number of documents that the cursor will retrieve.
 
 ## setLimit
 
-Limits the number of documents that the cursor can retrieve.
+Limits the total number of documents that the cursor can retrieve.
+Node.js accepts a nonnegative safe integer or a `BigInt` that fits in `size_t`.
+Increasing a limit lets iteration resume.
 
 **Parameters**
 
@@ -66,7 +76,7 @@ A self-reference to the cursor.
 
 ## runScript
 
-*DEPRECATED* don't use, please plan to remove it from existing code.
+*Deprecated.* The Node.js addon does not expose this method.
 
 Cursors can run Squirrel scripts to order, aggregate, format or otherwise process query results. 
 

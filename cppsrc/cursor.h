@@ -16,49 +16,27 @@ namespace Spino
     class Cursor
     {
     public:
-        Cursor(std::vector<Index>* indices, const std::string &query) : indices(indices), query(query), query_parser(*indices, query)
+        Cursor(std::vector<Index>* indices, const std::string &query)
         {
-            limit = SIZE_MAX;
-            n_results = 0;
-
-            instructions = *query_parser.parse_query(range);
-            executor.set_instructions(&instructions);
-
+            QueryParser parser(*indices, query);
+            const auto *instructions = parser.parse_query(range);
+            if (instructions->empty())
+                full_scan = indices;
+            executor.set_instructions(instructions);
             iter = range.first;
-            if (iter != range.second)
-            {
-                while (executor.execute_query(*iter->second) == false)
-                {
-                    ++iter;
-                    if (iter == range.second)
-                    {
-                        break;
-                    }
-                }
-            }
+            seek_match();
         }
 
-        ~Cursor()
+        bool has_next() const
         {
-        }
-
-        bool has_next()
-        {
-            if ((n_results < limit) && (iter != range.second))
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return n_results < limit && iter != range.second;
         }
 
         const char *next()
         {
             const DomView *result = next_dom();
             sb.Clear();
-            rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
+            writer.Reset(sb);
             if (result != nullptr)
             {
                 result->stringify(writer);
@@ -72,28 +50,14 @@ namespace Spino
 
         DomView *next_dom()
         {
-            if (has_next())
-            {
-                auto second = iter->second;
-                DomNode *ret = (*second);
-
-                n_results++;
-
-            
-                while (++iter != range.second)
-                {
-                    if (executor.execute_query(*iter->second))
-                    {
-                        break;
-                    }
-                }
-
-                return ret;
-            }
-            else
-            {
+            if (!has_next())
                 return nullptr;
-            }
+            DomNode *result = *iter->second;
+            ++n_results;
+            ++iter;
+            if (n_results < limit)
+                seek_match();
+            return result;
         }
 
         std::string run_script(std::string script) {
@@ -144,9 +108,15 @@ namespace Spino
 
         size_t count()
         {
-            size_t r = 0;
-            auto itr = range.first;
-            while (itr != range.second)
+            if (full_scan)
+                return std::min(limit, full_scan->front().index.size());
+            // The cursor has already evaluated the consumed prefix and located
+            // the next match. Counting must not move it or scan that prefix again.
+            if (!has_next())
+                return std::min(n_results, limit);
+            size_t r = n_results + 1;
+            auto itr = std::next(iter);
+            while (itr != range.second && r < limit)
             {
                 if (executor.execute_query(*itr->second))
                 {
@@ -164,20 +134,26 @@ namespace Spino
 
         void set_limit(size_t l)
         {
+            if (l > n_results && n_results >= limit)
+                seek_match();
             limit = l;
         }
 
     private:
-        [[maybe_unused]] std::vector<Index>* indices;
+        void seek_match()
+        {
+            while (iter != range.second && !executor.execute_query(*iter->second))
+                ++iter;
+        }
+
+        const std::vector<Index>* full_scan = nullptr;
         IndexIterator iter;
         IndexIteratorRange range;
-        std::string query;
-        std::vector<Token> instructions;
-        QueryParser query_parser;
         QueryExecutor executor;
-        size_t limit;
-        size_t n_results;
+        size_t limit = SIZE_MAX;
+        size_t n_results = 0;
         rapidjson::StringBuffer sb;
+        rapidjson::Writer<rapidjson::StringBuffer> writer;
     };
 }
 

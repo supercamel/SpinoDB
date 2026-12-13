@@ -1,10 +1,12 @@
 #include "database_private.h"
 #include "collection_private.h"
+#include "spino_error_private.h"
 
 G_BEGIN_DECLS
 
 
 G_DEFINE_TYPE(SpinoDatabase, spino_database, G_TYPE_OBJECT)
+G_DEFINE_QUARK(spino-error-quark, spino_error)
 
 
 
@@ -40,12 +42,13 @@ gchar* spino_database_execute(SpinoDatabase* self, const gchar* command)
         std::string result = self->db->execute(command);
         return g_strdup(result.c_str());
     }
-    catch(Spino::parse_error& err) {
-        g_warning("Error parsing query: %s", err.what());
+    catch(const std::exception& err) {
+        g_warning("Error executing command: %s", err.what());
     }
     catch(...) {
         g_warning("Unknown error caught while executing command.");
     }
+    return nullptr;
 }
 
 
@@ -67,14 +70,38 @@ void spino_database_drop_collection(SpinoDatabase* self, const gchar* name)
 }
 
 
+gboolean spino_database_save_checked(SpinoDatabase* self, const gchar* path, GError** error)
+{
+    return checked_operation(error, [&] {
+        if (self->db->save(path) == Spino::FILE_ERROR_NONE)
+            return true;
+        g_set_error(error, SPINO_ERROR, SPINO_ERROR_SAVE, "Cannot save database '%s'", path);
+        return false;
+    });
+}
+
 void spino_database_save(SpinoDatabase* self, const gchar* path)
 {
-    self->db->save(path);
+    GError *error = nullptr;
+    spino_database_save_checked(self, path, &error);
+    warn_on_error(error);
+}
+
+gboolean spino_database_load_checked(SpinoDatabase* self, const gchar* path, GError** error)
+{
+    return checked_operation(error, [&] {
+        if (self->db->load(path) == Spino::FILE_ERROR_NONE)
+            return true;
+        g_set_error(error, SPINO_ERROR, SPINO_ERROR_LOAD, "Cannot load database '%s'", path);
+        return false;
+    });
 }
 
 void spino_database_load(SpinoDatabase* self, const gchar* path)
 {
-    self->db->load(path);
+    GError *error = nullptr;
+    spino_database_load_checked(self, path, &error);
+    warn_on_error(error);
 }
 
 void spino_database_enable_journal(SpinoDatabase* self, const gchar* journal_path)
@@ -97,12 +124,12 @@ void spino_database_set_bool_value(SpinoDatabase* self, const gchar* key, gboole
     self->db->set_bool_value(key, value);
 }
 
-void spino_database_set_int_value(SpinoDatabase* self, const gchar* key, gint value)
+void spino_database_set_int_value(SpinoDatabase* self, const gchar* key, gint64 value)
 {
     self->db->set_int_value(key, value);
 }
 
-void spino_database_set_uint_value(SpinoDatabase* self, const gchar* key, guint value)
+void spino_database_set_uint_value(SpinoDatabase* self, const gchar* key, guint64 value)
 {
     self->db->set_uint_value(key, value);
 }
@@ -122,12 +149,12 @@ gboolean spino_database_get_bool_value(SpinoDatabase* self, const gchar* key)
     return self->db->get_bool_value(key);
 }
 
-gint spino_database_get_int_value(SpinoDatabase* self, const gchar* key)
+gint64 spino_database_get_int_value(SpinoDatabase* self, const gchar* key)
 {
     return self->db->get_int_value(key);
 }
 
-guint spino_database_get_uint_value(SpinoDatabase* self, const gchar* key)
+guint64 spino_database_get_uint_value(SpinoDatabase* self, const gchar* key)
 {
     return self->db->get_uint_value(key);
 }
@@ -137,7 +164,7 @@ double spino_database_get_double_value(SpinoDatabase* self, const gchar* key)
     return self->db->get_double_value(key);
 }
 
-const gchar* spino_database_get_string_value(SpinoDatabase* self, const gchar* key)
+gchar* spino_database_get_string_value(SpinoDatabase* self, const gchar* key)
 {
     const char* value = self->db->get_string_value(key);
     return g_strdup(value);

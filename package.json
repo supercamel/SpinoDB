@@ -5,11 +5,7 @@
 	"main": "./build/Release/spinodb.node",
 	"gypfile": true,
 	"dependencies": {
-		"bindings": "^1.5.0",
-		"mongodb": "^4.4.1",
-		"node-addon-api": "^5.0.0",
-		"node-gyp": "^9.0.0",
-		"nopt": "^7.2.0"
+		"node-addon-api": "8.5.0"
 	},
 	"keywords": [
 		"NoSQL",
@@ -23,7 +19,10 @@
 		"test": "bash tests/run_cpp_tests.sh",
 		"build": "node-gyp rebuild",
 		"clean": "node-gyp clean",
-		"install": "node-gyp rebuild"
+		"install": "node-gyp rebuild",
+		"test:node": "node --expose-gc --test tests/node/*.test.js",
+		"bench:node": "node --expose-gc benchmarks/node.js",
+		"test:all": "npm test && npm run test:node"
 	},
 	"author": "Sam Cowen",
 	"license": "MIT",

@@ -2,10 +2,10 @@
 
 SpinoDB has bindings for NodeJS and C/GObjects. GObject introspection automatically makes available bindings for a variety of languages such as Vala and Python. 
 
-The only differences between the NodeJS and GObject bindings are
+The Node.js and GObject bindings differ in several ways.
 
 * NodeJS bindings use CamelCase whereas GObject bindings use snake_case. 
-* NodeJS bindings can accept Javascript objects as documents for append() and update() whereas GObject bindings strictly use strings.
+* Node.js accepts JavaScript objects and JSON strings for `append()`, `update()` and `upsert()`.
 * GObject bindings have DocView and DocNode to traverse and create documents. Javascript is very efficient at dealing with JSON already and does not require those things. 
 
 
@@ -32,13 +32,13 @@ int main() {
 ## Persistence
 ### save
 
-Dumps the database to a JSON file.
+Writes a binary snapshot of the database. In Node.js, a failed save throws an error.
 
     db.save(<path name>)
 
 **Parameters**
 
-none
+1. The path for the snapshot.
 
 **Returns**
 
@@ -58,7 +58,9 @@ spino_database_save(db, "data.db");
 
 ### load
 
-Loads the database from a JSON file. Returns true on success or false on failure.
+Loads a binary snapshot. In Node.js, a successful load returns `true` and
+replaces all collections. Obtain new collection and cursor handles after loading.
+A failed load returns `false` and preserves the existing data and handles.
 
     db.load(<path>)
 
@@ -191,6 +193,13 @@ spino_database_drop_collection("students");
 
 
 ## Key Store
+
+In Node.js, `setIntValue` accepts signed 64-bit integers and `setUintValue`
+accepts unsigned 64-bit integers. Pass a safe integer `Number` or an in-range
+`BigInt`. Integer getters return a `Number` from `-9007199254740991` through
+`9007199254740991` and a `BigInt` otherwise. This applies even when the input
+was a small `BigInt`. A value outside the requested integer type's range reads
+as zero. Use `setDoubleValue` for finite floating-point numbers.
 
 ### setIntValue
 

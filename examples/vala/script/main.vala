@@ -13,9 +13,9 @@ void generate_random_solarsystems(Spino.Collection pc) {
     string[] star_types = {"solar", "hotblue", "reddwarf", "redgiant", "whitedwarf", "neutron"};
     string[] planet_types = {"gas", "rock"};
 
-    var doc = pc.create_node();
-    var arr = pc.create_node();
-    var planet_doc = pc.create_node();
+    var doc = new Spino.DocNode();
+    var arr = new Spino.DocNode();
+    var planet_doc = new Spino.DocNode();
 
     for(int i = 0; i < 1000000; i++) {
         doc.set_object();
@@ -43,7 +43,7 @@ void generate_random_solarsystems(Spino.Collection pc) {
 struct planetResult {
     public string star;
     public int planet;
-    public int dist;
+    public int64 dist;
 }
 
 string nativeValueFoo(Spino.Collection pc) {
@@ -118,7 +118,7 @@ string nativeFoo(Spino.Collection pc) {
                     planetResult pr = planetResult();
                     pr.star = node.get_string_member("name");
                     pr.planet = count;
-                    pr.dist = (int)node.get_int_member("dist");
+                    pr.dist = node.get_int_member("dist");
                     list.insert_sorted(pr, (a, b) => {
                         if(a.dist > b.dist) { return 1; }
                         else { return -1; }

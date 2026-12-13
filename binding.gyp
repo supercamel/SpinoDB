@@ -36,10 +36,11 @@
                 "cppsrc/squirrel/sqstdlib/sqstdio.cpp",
                 "cppsrc/squirrel/sqstdlib/sqstdsystem.cpp"
             ],
+            "defines": ["NAPI_VERSION=8", "NODE_ADDON_API_CPP_EXCEPTIONS_ALL", "SPINO_NODE"],
             "cflags!": ["-fno-exceptions"],
             "cflags_cc!": ["-fno-rtti", "-fno-exceptions"],
             "cflags": ["-O3"],
-            "cflags_cc": ["-O3"],
+            "cflags_cc": ["-O3", "-std=c++17"],
             'include_dirs': ["<!@(node -p \"require('node-addon-api').include\")", "cppsrc", "cppsrc/squirrel/include"],
             'dependencies': ["<!(node -p \"require('node-addon-api').gyp\")"],
             "conditions": [
@@ -47,8 +48,7 @@
                     "OS==\"mac\"", {
                         "xcode_settings": {
                             "OTHER_CFLAGS": [
-                                "-mmacosx-version-min=10.7",
-                                "-std=c++14",
+                                "-std=c++17",
                                 "-stdlib=libc++"
                             ],
                             "GCC_ENABLE_CPP_RTTI": "YES",

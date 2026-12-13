@@ -27,38 +27,37 @@
 class DatabaseWrapper : public Napi::ObjectWrap<DatabaseWrapper>
 {
 public:
-	static Napi::Object Init(Napi::Env env, Napi::Object exports);
-	DatabaseWrapper(const Napi::CallbackInfo &info);
-	~DatabaseWrapper();
+    static Napi::Object Init(Napi::Env env, Napi::Object exports);
+    DatabaseWrapper(const Napi::CallbackInfo &info);
 
-	static Napi::Value Escape(const Napi::CallbackInfo &info);
-	static Napi::Value Unescape(const Napi::CallbackInfo &info);
+    static Napi::Value Escape(const Napi::CallbackInfo &info);
+    static Napi::Value Unescape(const Napi::CallbackInfo &info);
 
 private:
-	Napi::Value getCollection(const Napi::CallbackInfo &info);
-	Napi::Value hasCollection(const Napi::CallbackInfo &info);
+    Napi::Value getCollection(const Napi::CallbackInfo &info);
+    Napi::Value hasCollection(const Napi::CallbackInfo &info);
     Napi::Value listCollections(const Napi::CallbackInfo &info);
     Napi::Value dropCollection(const Napi::CallbackInfo &info);
-	Napi::Value setBoolValue(const Napi::CallbackInfo& info);
-	Napi::Value getBoolValue(const Napi::CallbackInfo& info);
-	Napi::Value setIntValue(const Napi::CallbackInfo& info);
-	Napi::Value getIntValue(const Napi::CallbackInfo& info);
-	Napi::Value setUintValue(const Napi::CallbackInfo& info);
-	Napi::Value getUintValue(const Napi::CallbackInfo& info);
-	Napi::Value setStringValue(const Napi::CallbackInfo& info);
-	Napi::Value getStringValue(const Napi::CallbackInfo& info);
-	Napi::Value setDoubleValue(const Napi::CallbackInfo& info);
-	Napi::Value getDoubleValue(const Napi::CallbackInfo& info);
-	Napi::Value hasKey(const Napi::CallbackInfo& info);
-	Napi::Value save(const Napi::CallbackInfo& info);
-	Napi::Value load(const Napi::CallbackInfo& info);
-	Napi::Value enableJournal(const Napi::CallbackInfo& info);
-	Napi::Value disableJournal(const Napi::CallbackInfo& info);
-	Napi::Value consolidate(const Napi::CallbackInfo& info);
-	Napi::Value execute(const Napi::CallbackInfo& info);
+    Napi::Value setBoolValue(const Napi::CallbackInfo& info);
+    Napi::Value getBoolValue(const Napi::CallbackInfo& info);
+    Napi::Value setIntValue(const Napi::CallbackInfo& info);
+    Napi::Value getIntValue(const Napi::CallbackInfo& info);
+    Napi::Value setUintValue(const Napi::CallbackInfo& info);
+    Napi::Value getUintValue(const Napi::CallbackInfo& info);
+    Napi::Value setStringValue(const Napi::CallbackInfo& info);
+    Napi::Value getStringValue(const Napi::CallbackInfo& info);
+    Napi::Value setDoubleValue(const Napi::CallbackInfo& info);
+    Napi::Value getDoubleValue(const Napi::CallbackInfo& info);
+    Napi::Value hasKey(const Napi::CallbackInfo& info);
+    Napi::Value save(const Napi::CallbackInfo& info);
+    Napi::Value load(const Napi::CallbackInfo& info);
+    Napi::Value enableJournal(const Napi::CallbackInfo& info);
+    Napi::Value disableJournal(const Napi::CallbackInfo& info);
+    Napi::Value consolidate(const Napi::CallbackInfo& info);
+    Napi::Value execute(const Napi::CallbackInfo& info);
 
 
-	Spino::Database *db;
+    std::shared_ptr<Spino::Database> db;
 };
 
 #endif
