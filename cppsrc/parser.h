@@ -121,6 +121,9 @@ namespace Spino
 
         bool Key(const char *str, rapidjson::SizeType length, bool copy)
         {
+            // Member lookup and storage use null-terminated names.
+            if (std::memchr(str, '\0', length))
+                return false;
             OwnedNode node(dom_node_allocator.make());
             node->set_string(str, length, copy);
             stack.push_back(std::move(node));
@@ -173,6 +176,8 @@ namespace Spino
         // dom_node_allocator.delete_object(result);
         DomNode *parse(const std::string &str)
         {
+            if (str.find('\0') != std::string::npos)
+                throw json_parse_error("Unexpected null character in JSON");
             rapidjson::StringStream ss(str.c_str());
             return parse_stream(ss);
         }

@@ -29,6 +29,38 @@ int main() {
 }
 ```
 
+## execute
+
+`db.execute(commandJson)` takes a JSON string and returns a string. Build the
+command in application code and serialize it with a JSON encoder. For `find`,
+`findOne`, `update`, `upsert` and `drop`, you can supply a `params` array for
+the [placeholders in the query](../query_language.md#query-parameters).
+
+```js
+const result = db.execute(JSON.stringify({
+  cmd: 'find',
+  collection: 'orders',
+  query: '{$and:[{customer:?},{total:{$gt:?}}]}',
+  params: ['Lee', 25],
+  limit: 10
+}))
+const rows = JSON.parse(result)
+```
+
+The `params` field is an array in the command. For `update` and `upsert`, the
+`document` field remains a JSON string. Invalid parameters return a JSON
+object with an `error` field before the command runs. Malformed JSON can
+raise a parsing exception. Node.js callers working with `BigInt` can pass
+values directly to `bindQuery` and use the collection methods.
+
+Command fields `collection`, `field`, `key`, `query` and `document` reject
+embedded null characters. A string in `params` can contain a null character.
+
+The `drop` command requires an unsigned integer `limit`. **Zero means all
+matches** in this command. Use `1` to remove at most one document.
+Negative numbers, fractions and booleans are rejected.
+The direct Node.js method `collection.drop(query, 0)` removes none.
+
 ## Persistence
 ### save
 

@@ -8,6 +8,7 @@ using namespace std;
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -168,7 +169,7 @@ namespace Spino
                         return compare_large_numbers(other, a) < 0;
                     return a < b;
                 }
-                return is_string() && other.is_string() && strcmp(get_string(), other.get_string()) < 0;
+                return is_string() && other.is_string() && compare_string(other) < 0;
             }
 
             bool equals(DomView *other) const;
@@ -219,6 +220,12 @@ namespace Spino
             void stringify(rapidjson::Writer<rapidjson::StringBuffer>& sb) const;
             std::string stringify() const;
         protected:
+            int compare_string(const DomView &other) const
+            {
+                return std::string_view(get_string(), get_string_length()).compare(
+                    std::string_view(other.get_string(), other.get_string_length()));
+            }
+
             DOM_NODE_TYPE type;
             DomNodeValue value;
 

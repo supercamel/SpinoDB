@@ -146,7 +146,7 @@ namespace Spino
         }
         else if (is_string() && other.is_string())
         {
-            return strcmp(get_string(), other.get_string()) >= 0;
+            return compare_string(other) >= 0;
         }
         return false;
     }
@@ -159,22 +159,14 @@ namespace Spino
         }
         else if (is_string() && other.is_string())
         {
-            return strcmp(get_string(), other.get_string()) <= 0;
+            return compare_string(other) <= 0;
         }
         return false;
     }
 
     bool DomView::operator>(const DomView &other) const
     {
-        if (is_numeric() && other.is_numeric())
-        {
-            return other < *this;
-        }
-        else if (is_string() && other.is_string())
-        {
-            return strcmp(get_string(), other.get_string()) > 0;
-        }
-        return false;
+        return other < *this;
     }
 
     bool DomView::equals(DomView* other) const

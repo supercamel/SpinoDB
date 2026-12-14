@@ -49,11 +49,13 @@ col.append({ idx: 1, name: "Dave" });
 
 ## Finding Documents
 
-If only one result is expected, the findOne function should be used.
+Use `findOne` to get the first matching document. Bind the value once and
+reuse the [query](query_language.md#query-parameters) for later operations.
 
-```
-var docstr = col.findOne("{idx:1}");
-// docstr now contains the JSON document as a string
+```js
+const byIndex = spino.bindQuery('{idx:?}', [1])
+const row = col.findOne(byIndex)
+console.log(row.name) // Dave
 ```
 
 For iterating over multiple results, use the find function. find will return a Cursor object which is used to iterate over the results. 
@@ -69,16 +71,16 @@ while(cursor.hasNext()) {
 
 The collection update function will merge a new document into an existing one. It cannot remove fields but it will add new fields and overwrite existing ones.
 
-```
-// for all documents where idx is 1, change the name field to Steve
-col.update("{\"idx\":1}", {\"name\":"Steve"});
+```js
+// Change the name on every matching document.
+col.update(byIndex, { name: 'Steve' })
 ```
 
 ## Deleting Documents
 
-```
-// delete all documents where idx is 1
-col.drop("{\"idx\":1"});
+```js
+// Delete at most one matching document.
+const removed = col.drop(byIndex, 1)
 ```
 
 ## Key Value Store

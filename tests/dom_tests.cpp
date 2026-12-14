@@ -134,6 +134,8 @@ namespace
         Parser parser;
         const auto before = dom_node_allocator.get_n_allocations();
         expect_error<json_parse_error>([&]{ parser.parse(R"({"name":)"); });
+        expect_error<json_parse_error>([&]{ parser.parse(std::string("{}\0", 3)); });
+        expect_error<json_parse_error>([&]{ parser.parse(R"({"a\u0000b":1})"); });
         assert(dom_node_allocator.get_n_allocations() == before);
         // The SAX handler must reject a non-string key and release its nodes.
         {

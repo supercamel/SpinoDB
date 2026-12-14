@@ -169,7 +169,13 @@ namespace
             R"({"cmd":"append","collection":"c","document":0})",
             R"({"cmd":"update","collection":"c","query":"{}","document":0})",
             R"({"cmd":"upsert","collection":"c","query":"{}","document":0})",
-            R"({"cmd":"drop","collection":"c","query":"{}","limit":"one"})"
+            R"({"cmd":"drop","collection":"c","query":"{}","limit":"one"})",
+            R"({"cmd":"drop","collection":"c","query":"{}","limit":-1})",
+            R"({"cmd":"drop","collection":"c","query":"{}","limit":false})",
+            R"({"cmd":"drop","collection":"c","query":"{}","limit":0.25})",
+            R"({"cmd":"findOne","collection":"c\u0000d","query":"{}"})",
+            R"({"cmd":"upsert","collection":"c","query":"{n:?}","params":[],"document":"{}"})",
+            R"({"cmd":"dropCollection","collection":"c","query":"{}","params":[]})"
         }) {
             expect_rejection(db, dir, command);
         }
@@ -182,7 +188,12 @@ namespace
         for (auto command : {
             R"({"cmd":"append","collection":"c","document":"[]"})",
             R"({"cmd":"update","collection":"c","query":"{}","document":"[]"})",
-            R"({"cmd":"upsert","collection":"c","query":"{}","document":"[]"})"
+            R"({"cmd":"upsert","collection":"c","query":"{}","document":"[]"})",
+            R"({"cmd":"drop","collection":"c","query":"{v:?}","params":[{}],"limit":1})",
+            R"({"cmd":"drop","collection":"c","query":"{v:1}\u0000","limit":1})",
+            R"({"cmd":"update","collection":"c","query":"{v:?}","params":[1,2],"document":"{}"})",
+            R"({"cmd":"append","collection":"c","document":"{}\u0000"})",
+            R"({"cmd":"setValue","key":"mode\u0000","value":"day"})"
         }) {
             expect_rejection(db, dir, command);
             auto *found = col->find_one_dom("v", value);
@@ -204,6 +215,36 @@ namespace
         assert(col->find_one("{v:2}") == R"({"_id":1,"v":2})");
         const auto after = contents(dir.file("journal"));
         assert(after.size() > pending.size() && after.compare(0, pending.size(), pending) == 0);
+    }
+
+    void test_bound_commands()
+    {
+        TempDirectory dir;
+        Database db;
+        const auto log = dir.file("journal");
+        db.enable_journal(log);
+        auto *col = db.get_collection("c");
+        col->append(R"({"name":"A"})");
+        col->append(R"({"name":"A\u0000B"})");
+        col->create_index("name");
+        assert(db.execute(R"({"cmd":"findOne","collection":"c","query":"{name:?}","params":["A\u0000B"]})") ==
+               R"({"_id":1,"name":"A\u0000B"})");
+        assert(db.execute(R"({"cmd":"update","collection":"c","query":"{name:?}","params":["A\u0000B"],"document":"{\"ok\":true}"})") == ok);
+        assert(db.execute(R"({"cmd":"find","collection":"c","query":"{ok:?}","params":[true]})") ==
+               R"([{"_id":1,"name":"A\u0000B","ok":true}])");
+        assert(db.execute(R"({"cmd":"upsert","collection":"c","query":"{name:?}","params":["A"],"document":"{\"name\":\"C\"}"})") == ok);
+        assert(db.execute(R"({"cmd":"drop","collection":"c","query":"{name:?}","params":["C"],"limit":1})") == ok);
+        assert(col->size() == 1 && col->find_one("{ok:true}") == R"({"_id":1,"name":"A\u0000B","ok":true})");
+        db.disable_journal();
+        Database restored;
+        restored.enable_journal(log);
+        assert(restored.consolidate(dir.file("snapshot")) == FILE_ERROR_NONE);
+        assert(snapshot(restored, dir) == snapshot(db, dir));
+
+        const std::string name = "north \"A\"\\B\n";
+        db.get_collection(name)->append("{}");
+        OwnedNode exported(DomNode::from_json(snapshot(db, dir)));
+        assert(exported->has_member(name));
     }
 
     void test_recovery()
@@ -402,6 +443,7 @@ void database_tests()
 {
     test_store_and_files();
     test_commands();
+    test_bound_commands();
     test_command_contracts();
     test_recovery();
     test_drop_journal_contract();

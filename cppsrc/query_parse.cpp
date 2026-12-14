@@ -21,7 +21,7 @@
 #include "query_parser.h"
 
 #include <charconv>
-#include <sstream>
+#include <cmath>
 #include <set>
 #include "collection.h"
 
@@ -31,8 +31,54 @@ using namespace Spino;
 
 QueryParser::QueryParser(const std::vector<Index> &indicies, const std::string& query_string) : indicies(indicies), query_string(query_string)
 {
-    cursor = 0;
     instructions.reserve(10);
+}
+
+struct QueryParser::Bindings
+{
+    ElementIterator values;
+    std::string output;
+    size_t copied = 0;
+
+    TOKEN append(const std::string &query, size_t position)
+    {
+        if (!values.has_next())
+            throw parse_error("Missing query parameter");
+        const auto &value = values.next();
+        TOKEN type;
+        if (value.is_string())
+            type = TOK_STRING_LITERAL;
+        else if (value.get_type() == DOM_NODE_TYPE_BOOL)
+            type = TOK_BOOL_LITERAL;
+        else if (value.is_numeric() && std::isfinite(value.get_numeric_as_double()))
+            type = TOK_NUMERIC_LITERAL;
+        else
+            throw parse_error("Expected a string, boolean or finite number as query parameter");
+
+        // Only the template is lexed here. A serialized value always occupies
+        // one complete literal and cannot introduce another placeholder.
+        output.append(query, copied, position - copied);
+        output += value.stringify();
+        copied = position + 1;
+        return type;
+    }
+};
+
+std::string Spino::bind_query(const std::string &query, const DomView &params)
+{
+    if (params.get_type() != DOM_NODE_TYPE_ARRAY)
+        throw parse_error("Expected an array of query parameters");
+
+    const std::vector<Index> no_indices;
+    QueryParser parser(no_indices, query);
+    QueryParser::Bindings bindings{params.element_begin(), {}};
+    parser.bindings = &bindings;
+    parser.parse_expression(false);
+    parser.expect(TOK_EOF, "Unexpected text after query");
+    if (bindings.values.has_next())
+        throw parse_error("Unused query parameter");
+    bindings.output.append(query, bindings.copied);
+    return std::move(bindings.output);
 }
 
 
@@ -92,16 +138,11 @@ inline Token QueryParser::lex()
         case ',':
             next();
             return Token(TOK_COMMA, nullptr, 0);
+        case '?':
+            next();
+            return Token(TOK_PARAMETER);
         case '"':
-        {
-            /*
-            const char *start = &cursor_ptr()[1];
-            size_t len = read_string_literal();
-            return Token(TOK_STRING_LITERAL, start, len);
-            */
             return read_string_literal();
-        }
-        break;
         case '$':
         {
             next();
@@ -171,7 +212,7 @@ inline Token QueryParser::lex()
         break;
         }
         // if the current character is alphabetic (a-z, A-Z)
-        if (isalpha(curc()) || curc() == '_')
+        if (isalpha(static_cast<unsigned char>(curc())) || curc() == '_')
         {
             const char *start = cursor_ptr();
             // read an identifier
@@ -187,7 +228,7 @@ inline Token QueryParser::lex()
             return Token(TOK_FIELD_NAME, start, ident);
         }
         // if it's a number
-        else if (isdigit(curc()) || (curc() == '-'))
+        else if (isdigit(static_cast<unsigned char>(curc())) || (curc() == '-'))
         {
             // read a numeric literal
             const char *start = cursor_ptr();
@@ -208,7 +249,7 @@ size_t QueryParser::read_identifier()
 {
     size_t counter = 0;
     while ((cursor < query_string.length()) &&
-           (isalpha(curc()) || isdigit(curc()) || (curc() == '_') || (curc() == '.')))
+           (isalnum(static_cast<unsigned char>(curc())) || (curc() == '_') || (curc() == '.')))
     {
         next();
         counter++;
@@ -228,6 +269,8 @@ Token QueryParser::read_string_literal()
     next();
     while (cursor < query_string.length())
     {
+        if (static_cast<unsigned char>(curc()) < 0x20)
+            throw parse_error("Unescaped control character in query string");
         // parse escape sequences
         if( curc() == '\\' )
         {
@@ -295,15 +338,13 @@ void Token::set_number(DomNode &out) const
 
 double QueryParser::read_numeric_literal()
 {
-    int len = 0;
-    char *end;
-    double result = strtod(cursor_ptr(), &end);
-    len = end - cursor_ptr();
-    if (len == 0)
-    {
+    // Query numbers use a dot for decimals and a comma between operands,
+    // regardless of the locale of the application reading the journal.
+    double result;
+    auto parsed = std::from_chars(cursor_ptr(), query_string.data() + query_string.size(), result);
+    if (parsed.ec != std::errc() || !std::isfinite(result))
         throw parse_error("Invalid numeric literal");
-    }
-    cursor += len;
+    cursor = parsed.ptr - query_string.data();
     return result;
 }
 
@@ -393,6 +434,8 @@ void QueryParser::parse_expression(bool allow_index)
     expect(TOK_COLON, "Expected a colon after field or logical operator");
     if (tok.token == TOK_FIELD_NAME || tok.token == TOK_STRING_LITERAL)
     {
+        if (tok.string_needs_unescape && unescape(std::string(tok.raw, tok.len)).find('\0') != std::string::npos)
+            throw parse_error("Unexpected null character in field name");
         tok.token = TOK_FIELD_NAME;
         instructions.push_back(tok);
         size_t operand = instructions.size();
@@ -450,13 +493,13 @@ void QueryParser::parse_operator_expression()
         parse_literal();
         break;
     case TOK_STARTS_WITH:
-        instructions.push_back(expect(TOK_STRING_LITERAL, "Expected prefix string"));
+        parse_literal(TOK_STRING_LITERAL);
         break;
     case TOK_RANGE:
         expect(TOK_LH_BRACKET, "Expected range");
-        instructions.push_back(expect(TOK_NUMERIC_LITERAL, "Expected numeric lower bound"));
+        parse_literal(TOK_NUMERIC_LITERAL);
         expect(TOK_COMMA, "Expected comma after lower bound");
-        instructions.push_back(expect(TOK_NUMERIC_LITERAL, "Expected numeric upper bound"));
+        parse_literal(TOK_NUMERIC_LITERAL);
         expect(TOK_RH_BRACKET, "Missing end of range");
         break;
     case TOK_REGEX:
@@ -487,7 +530,7 @@ void QueryParser::parse_operator_expression()
         break;
     }
     case TOK_EXISTS:
-        instructions.push_back(expect(TOK_BOOL_LITERAL, "Expected true/false literal after $exists"));
+        parse_literal(TOK_BOOL_LITERAL);
         break;
     case TOK_TYPE:
     {
@@ -509,9 +552,13 @@ void QueryParser::parse_operator_expression()
 /**
  * Parses a literal value such as a string, number or true/false
  */
-void QueryParser::parse_literal()
+void QueryParser::parse_literal(std::optional<TOKEN> required)
 {
     auto tok = lex();
+    if (tok.token == TOK_PARAMETER && bindings)
+        tok.token = bindings->append(query_string, cursor - 1);
+    if (required && tok.token != *required)
+        throw parse_error(std::string("Expected a literal of type ") + token_to_string(*required));
     switch (tok.token)
     {
     case TOK_STRING_LITERAL:

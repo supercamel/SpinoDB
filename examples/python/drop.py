@@ -22,12 +22,14 @@ col.append(json.dumps(doc))
 
 print("executing command")
 
-db.execute(json.dumps({
-    "cmd": "drop", 
-    "collection": "test", 
-    "query": "{$and:[{name:\"Bruce\"},{species:\"Shark\"}]}", 
-    "limit": 1 
-    }))
+response = db.execute(json.dumps({
+    "cmd": "drop",
+    "collection": "test",
+    "query": "{$and:[{name:?},{species:?}]}",
+    "params": ["Bruce", "Shark"],
+    "limit": 1
+}))
+assert json.loads(response) == {"msg": "OK"}
 
 print("execute completed")
 
@@ -41,11 +43,9 @@ for i in range(0, 1000000):
     doc = { "name": "Camel", "i": i }
     col.append(json.dumps(doc))
 
-print("dropping")
-# now drop them
+# Time one deletion by indexed value.
+target = 999999
 start = time.time()
-for i in range(0, 1):
-    col.drop_one("{i:" + str(999999-i) + "}")
-    print(i)
+col.drop_one(Spino.bind_query("{i:?}", json.dumps([target])))
 end = time.time()
-print("dropped 1 million documents in " + str(end - start) + " seconds")
+print("dropped one indexed document in " + str(end - start) + " seconds")

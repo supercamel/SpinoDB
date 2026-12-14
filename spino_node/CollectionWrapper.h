@@ -9,6 +9,7 @@ public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
     CollectionWrapper(const Napi::CallbackInfo &info);
 private:
+    static Napi::Value bindQuery(const Napi::CallbackInfo &info);
     Napi::Value getName(const Napi::CallbackInfo &info);
     Napi::Value createIndex(const Napi::CallbackInfo &info);
     Napi::Value dropIndex(const Napi::CallbackInfo &info);

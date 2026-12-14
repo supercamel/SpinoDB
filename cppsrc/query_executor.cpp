@@ -204,7 +204,8 @@ namespace Spino
             case TOK_REGEX:
             {
                 const auto *value = pop();
-                push(value->is_string() && std::regex_match(value->get_string(), *step.regex));
+                push(value->is_string() && std::regex_match(value->get_string(),
+                     value->get_string() + value->get_string_length(), *step.regex));
                 break;
             }
             default:

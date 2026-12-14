@@ -6,7 +6,7 @@ const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { Worker } = require('node:worker_threads')
-const { Spino, escape, unescape } = require('../..')
+const { Spino, bindQuery, escape, unescape } = require('../..')
 
 const min = -(1n << 63n)
 const max = (1n << 63n) - 1n
@@ -255,6 +255,58 @@ test('escape and unescape preserve JSON string content and report errors', () =>
     assert.throws(() => fn(null), TypeError)
     assert.throws(() => fn('', ''), TypeError)
   }
+})
+
+test('bound values remain single literals across reads, writes and indexes', () => {
+  const c = new Spino().getCollection('items')
+  const names = ['', 'a', 'a\0b', '"quoted" \\ and ?\t\n', '$gt', 'items: [1, 2]', '東京🍐'.repeat(50)]
+  names.push(JSON.stringify({ label: '?' }), String.fromCharCode(...Array.from({ length: 32 }, (_, i) => i)))
+  c.appendMany(names.map((name, i) => ({ name, n: unsignedMax - BigInt(i) })))
+  for (const indexed of [false, true]) {
+    if (indexed) c.createIndex('name')
+    for (const [i, name] of names.entries()) {
+      const n = unsignedMax - BigInt(i)
+      const query = bindQuery('{$and:[{name:?},{n:?}]}', [name, n])
+      assert.deepEqual(c.find(query).toArray(), [{ _id: i, name, n }])
+      assert.equal(c.findOne(bindQuery('{name:?}', [name]))._id, i)
+    }
+  }
+  const one = bindQuery('{name:?}', [names[3]])
+  c.update(one, { changed: true })
+  assert.deepEqual(c.find('{changed:true}').toArray().map(d => d._id), [3])
+  c.upsert(one, { name: 'replacement', n: min })
+  assert.equal(c.size(), names.length)
+  assert.equal(c.findOne(one), '')
+  assert.equal(c.drop(bindQuery('{n:?}', [min]), 1), 1)
+  assert.equal(c.drop(bindQuery('{name:?}', ['a\0b'])), 1)
+  assert.deepEqual(c.find('{}').toArray().map(d => d._id), [0, 1, 4, 5, 6, 7, 8])
+})
+
+test('invalid query parameters leave rows, cursors and journals intact', t => {
+  const { journal } = files(t)
+  const db = new Spino()
+  db.enableJournal(journal)
+  const c = db.getCollection('items')
+  c.append({ n: 7 })
+  const cursor = c.find('{}')
+  const before = readFileSync(journal)
+  for (const value of [null, undefined, {}, [], Symbol(), () => 7, { toString() { return '7' } }]) {
+    assert.throws(() => c.drop(bindQuery('{n:?}', [value])), TypeError)
+  }
+  for (const value of [NaN, Infinity, 2 ** 53, unsignedMax + 1n, min - 1n]) {
+    assert.throws(() => c.update(bindQuery('{n:?}', [value]), { n: 8 }), RangeError)
+  }
+  for (const args of [[], ['{}'], [1, []], ['{}', {}], ['{}\0', []], ['{}', [], []]]) {
+    assert.throws(() => bindQuery(...args), TypeError)
+  }
+  for (const args of [['{n:?}', []], ['{n:?}', [1, 2]], ['{?:7}', ['n']],
+    ['{n:{$regex:?}}', ['7']], ['{n:{$range:[?,?]}}', [1, '7']]]) {
+    assert.throws(() => c.upsert(bindQuery(...args), { n: 8 }))
+  }
+  assert.equal(c.drop(bindQuery('{n:?}', ['7'])), 0)
+  assert.deepEqual(cursor.toArray(), [{ _id: 0, n: 7 }])
+  assert.deepEqual(readFileSync(journal), before)
+  db.disableJournal()
 })
 
 test('execute keeps its string protocol and shares collections with direct calls', () => {

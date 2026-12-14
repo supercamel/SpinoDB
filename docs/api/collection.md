@@ -10,8 +10,20 @@ elements become `null`. Circular values throw. An explicit `_id` must be an
 unsigned 64-bit integer.
 
 Use `BigInt` for integers outside the safe JavaScript `Number` range.
-Such values come back as `BigInt`. Use plain decimal digits in query strings,
-for example `collection.findOne('{_id:9007199254740993}')`.
+Such values come back as `BigInt`.
+
+## Passing values to queries
+
+Use the module's [`bindQuery`](../query_language.md#query-parameters) helper
+with `find`, `findOne`, `update`, `upsert` and `drop`. It returns a query string
+and throws if the parameters do not match the template.
+
+```js
+const { bindQuery } = require('spinodb')
+const byId = bindQuery('{_id:?}', [9007199254740993n])
+const row = collection.findOne(byId)
+collection.update(byId, { processed: true })
+```
 
 ## getName
 
@@ -160,7 +172,9 @@ Deletes every document that matches the query.
 **Parameters**
 
 1. A query as a string
-2. Optional. A maximum number of documents to remove. By default, there is no limit.
+2. Optional. Node.js removes all matches by default. Pass `1` to remove at most
+   one match or `0` to remove none. The [JSON command](database.md#execute)
+   uses a different convention for zero.
 
 **Returns**
 

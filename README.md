@@ -23,11 +23,11 @@ both C++ and Node.js. The Node.js suite uses the built-in test runner and
 exercises garbage collection and worker threads.
 
 ```js
-const { Spino } = require('spinodb')
+const { Spino, bindQuery } = require('spinodb')
 const db = new Spino()
 const orders = db.getCollection('orders')
 orders.append({ order: 9007199254740993n, items: ['tea', 'rice'] })
-const row = orders.findOne('{order:9007199254740993}')
+const row = orders.findOne(bindQuery('{order:?}', [9007199254740993n]))
 console.log(row.order) // 9007199254740993n
 ```
 
@@ -35,6 +35,12 @@ Integer getters and document fields return a JavaScript `Number` within the
 safe integer range and a `BigInt` outside it. Pass larger integers as `BigInt`
 to preserve all 64 bits. The addon rejects unsafe integer `Number` inputs.
 Use `setDoubleValue` for floating-point values.
+
+Keep the query text in your application and pass external values in the
+parameter array. Each unquoted `?` stands for one string, number or boolean.
+Existing raw query strings still work. Replace any concatenation of user
+input with [query parameters](docs/query_language.md#query-parameters).
+See the [security guide](SECURITY.md) for validation and deletion examples.
 
 ## GObject
 

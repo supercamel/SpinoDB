@@ -47,6 +47,7 @@ def check_bindings(directory):
     assert items.find("{}").next_view() is None
     expect_error(Spino.Error.DOCUMENT, items.append_checked, "[]")
     expect_error(Spino.Error.QUERY, items.update_checked, "{qty:}", "{}")
+    expect_error(Spino.Error.QUERY, Spino.bind_query, "{text:?}", "[]")
     assert items.get_size() == 0
 
     doc = Spino.DocNode.new()
@@ -56,6 +57,9 @@ def check_bindings(directory):
     doc.add_string_member("text", "Sydney")
     doc.from_view(doc.get_view())
     items.append_node(doc)
+    query = Spino.bind_query("{$and:[{text:?},{high:?}]}", json.dumps(["Sydney", 2**64 - 1]))
+    assert items.find(query).count() == 1
+    assert items.find(Spino.bind_query("{text:?}", json.dumps(['Sydney "A"\\?']))).count() == 0
     assert doc.get_view().get_value_type() == Spino.VALUETYPE.NULL
     patch = Spino.DocNode.new()
     patch.from_json('{"qty":5000000000}')

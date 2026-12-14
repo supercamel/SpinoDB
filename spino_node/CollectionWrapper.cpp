@@ -5,6 +5,7 @@ using namespace Binding;
 
 Napi::Object CollectionWrapper::Init(Napi::Env env, Napi::Object exports)
 {
+    exports.Set("bindQuery", Napi::Function::New(env, bindQuery));
     Napi::Function func =
         DefineClass(env,
                     "Collection",
@@ -153,6 +154,24 @@ namespace
             throw Napi::TypeError::New(value.Env(), "Expected a document with an optional unsigned integer _id");
         return node;
     }
+}
+
+Napi::Value CollectionWrapper::bindQuery(const Napi::CallbackInfo &info)
+{
+    const auto query = argument(info, 2);
+    if (!info[1].IsArray())
+        throw Napi::TypeError::New(info.Env(), "Expected an array of query parameters");
+    Spino::DomNode params;
+    params.set_array();
+    forEachElement(info[1].As<Napi::Array>(), [&](Napi::Value value) {
+        const auto type = value.Type();
+        if (type != napi_string && type != napi_boolean && type != napi_number && type != napi_bigint)
+            throw Napi::TypeError::New(info.Env(), "Expected a scalar query parameter");
+        auto scalar = fromJS(value, type, nullptr);
+        params.push_back(scalar.get());
+        scalar.release();
+    });
+    return Napi::String::New(info.Env(), Spino::bind_query(query, params));
 }
 
 Napi::Value Binding::toJS(Napi::Env env, const Spino::DomView *node, const ResultKeys *keys)

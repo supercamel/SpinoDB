@@ -96,9 +96,7 @@ namespace Spino
         const bool limited = jw.get_enabled() && limit < nodes.size();
         std::vector<uint64_t> removed;
 
-        if (limit == 0 || nodes.empty())
-            return 0;
-
+        // Upsert relies on drop validating the query even for an empty collection.
         QueryParser parser(indices, query);
         IndexIteratorRange range;
         executor.set_instructions(parser.parse_query(range));

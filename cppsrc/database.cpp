@@ -431,6 +431,32 @@ namespace Spino
         }
 
         const std::string cmd(command->get_string(), command->get_string_length());
+        // These command fields cross null-terminated interfaces. Document
+        // values and query parameters retain their full string lengths.
+        for (const char *field : {"collection", "field", "query", "document", "key"})
+        {
+            const auto *value = doc->find_member(field);
+            if (value && value->is_string() && std::memchr(value->get_string(), '\0', value->get_string_length()))
+                return "{\"error\":\"Unexpected null character in command field\"}";
+        }
+
+        if (const auto *params = doc->find_member("params"))
+        {
+            auto *query = doc->get_member_node("query");
+            if (!query || !query->is_string() ||
+                (cmd != "findOne" && cmd != "find" && cmd != "update" && cmd != "upsert" && cmd != "drop"))
+                return "{\"error\":\"params requires a query command with a string query\"}";
+            try
+            {
+                const auto bound = bind_query(query->get_string(), *params);
+                query->set_string(bound.c_str(), bound.size());
+            }
+            catch (const parse_error &error)
+            {
+                return "{\"error\":\"" + escape(error.what()) + "\"}";
+            }
+        }
+
         if (cmd == "count")
         {
             size_t count = collections.size();
@@ -647,9 +673,10 @@ namespace Spino
                 DomView querynode = doc->get_member("query");
                 DomView limitnode = doc->get_member("limit");
 
-                if ((!colnode.is_string()) || (!querynode.is_string()) || (!limitnode.is_numeric()))
+                if (!colnode.is_string() || !querynode.is_string() ||
+                    limitnode.get_type() != DOM_NODE_TYPE_UINT || limitnode.get_uint() > SIZE_MAX)
                 {
-                    result = "{\"error\":\"collection and document must be of type string. limit must be an unsigned integer.\"}";
+                    result = "{\"error\":\"collection and query must be strings and limit must be an unsigned integer\"}";
                     goto cleanup;
                 }
 
@@ -657,16 +684,12 @@ namespace Spino
                 if (replay && doc->has_member("ids"))
                 {
                     const auto &ids = doc->get_member("ids");
-                    if (ids.get_type() != DOM_NODE_TYPE_ARRAY || limitnode.get_type() != DOM_NODE_TYPE_UINT ||
+                    if (ids.get_type() != DOM_NODE_TYPE_ARRAY ||
                         !col->replay_drop(querynode.get_string(), ids, limitnode.get_uint()))
                         return "{\"error\":\"Journal deletion does not match the snapshot\"}";
                 }
-                else if(limitnode.get_numeric_as_double() < 0.5) {
-                    col->drop(querynode.get_string(), SIZE_MAX);
-                }
-                else {
-                    col->drop(querynode.get_string(), limitnode.get_numeric_as_double()+0.5);
-                }
+                else
+                    col->drop(querynode.get_string(), limitnode.get_uint() ? limitnode.get_uint() : SIZE_MAX);
                 result = "{\"msg\":\"OK\"}";
 
             }
@@ -718,7 +741,7 @@ namespace Spino
 
     void Database::save_json_collection(ofstream &ofile, Collection* col) const
     {
-        ofile << "\"" << col->get_name() << "\":[";
+        ofile << "\"" << escape(col->get_name()) << "\":[";
         auto cursor = col->find("{}");
         while (cursor->has_next())
         {

@@ -24,6 +24,7 @@
 #include <string>
 #include <list>
 #include <memory>
+#include <optional>
 #include <exception>
 #include <regex>
 #include "dom_node.h"
@@ -111,6 +112,7 @@ namespace Spino
 		TOK_COMMA,
 		TOK_EXISTS,
 		TOK_TYPE,
+		TOK_PARAMETER,
 		TOK_EOF
 	};
 
@@ -154,6 +156,8 @@ namespace Spino
 			return "string";
 		case TOK_TYPE:
 			return "type";
+		case TOK_PARAMETER:
+			return "parameter";
 		default:
 			return "grammar";
 		}
@@ -200,7 +204,10 @@ namespace Spino
 		const Index& scan_index() const { return selected ? *selected : indicies.front(); }
 
 	private:
-		uint32_t cursor = 0;
+		friend std::string bind_query(const std::string&, const DomView&);
+		struct Bindings;
+		Bindings *bindings = nullptr;
+		size_t cursor = 0;
 		Token lookahead{TOK_EOF};
 		bool has_lookahead = false;
 
@@ -228,7 +235,7 @@ namespace Spino
 		void parse_expression(bool allow_index);
 		Token expect(TOKEN type, const char* message);
 		void parse_operator_expression();
-		void parse_literal();
+		void parse_literal(std::optional<TOKEN> required = std::nullopt);
 		void parse_literal_list();
 
 		void select_index(const Token& field, size_t operand);
@@ -240,6 +247,10 @@ namespace Spino
 
 		std::vector<Token> instructions;
 	};
+
+	// Bind a DOM array of scalar values to literal positions in a trusted query.
+	// The result can be passed to any collection method or stored in a journal.
+	std::string bind_query(const std::string& query, const DomView& params);
 
 }
 

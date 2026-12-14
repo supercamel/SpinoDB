@@ -57,10 +57,15 @@ for(var i = 0; i < 10; i++) {
     col.append({count: i});
 }
 
-// find the document where count is 5
-var result = col.findOne("{count:5}");
-resultObj = JSON.parse(resultObj);
+// Bind the value separately from the query text.
+const wanted = 5
+const result = col.findOne(spino.bindQuery('{count:?}', [wanted]))
+console.log(result.count) // 5
 ```
+
+Use [query parameters](query_language.md#query-parameters) for values supplied
+by a caller. Node.js `findOne` returns an object on a match and an empty string
+on a miss.
 
 
 Refer to the examples directory on GitHub
